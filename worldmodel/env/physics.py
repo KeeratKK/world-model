@@ -66,31 +66,11 @@ def random_state(rng: np.random.Generator, cfg: PhysicsConfig, max_ball_speed: f
     return State(agent_pos, np.zeros(2), ball_pos, ball_vel)
 
 def step(state: State, action: int, cfg: PhysicsConfig) -> State:
-    """Advance the world by one timestep. Return a NEW State and leave `state` unchanged.
+    """Advance the world by one timestep and return a new State; `state` is not modified.
 
-    YOUR TASK (roadmap step 1). A suggested order within one step:
-
-      1. Forces -> velocities. The agent gets `cfg.thrust * ACTION_DIRECTIONS[action]`, and both
-         bodies get `cfg.gravity` in +y.
-      2. Drag: multiply both velocities by (1 - cfg.drag).
-      3. Speed cap: if a body's speed is above cfg.max_speed, rescale its velocity down to it.
-      4. Positions: pos += vel. Updating velocity before position is "semi-implicit Euler".
-         Worth thinking about why it is more stable than updating position first.
-      Then repeat steps 5 and 6 together `cfg.solver_iterations` times:
-      5. Agent-ball collision: if the discs overlap, (a) push them apart along the line between their
-         centres, sharing the push by inverse mass, then (b) if they are moving toward each other,
-         apply an impulse along that line using cfg.restitution. To learn the formula, search for
-         "impulse-based collision response between two circles".
-      6. Walls: if a body is past a wall, move it back to exactly radius distance from that wall,
-         and set that velocity component to point away from the wall, scaled by cfg.restitution.
-         Doing walls last means nothing ends a step outside the arena.
-
-      Why repeat? When the agent pushes the ball into the floor, fixing the overlap pushes the ball
-      into the wall, and then fixing the wall pushes it back into the agent. A single pass leaves
-      them overlapping by several pixels. Repeating the pair converges, and this is how real physics
-      engines resolve contacts too ("iterative constraint solver").
-
-    The tests in tests/test_env.py are the spec. Run: pytest tests/test_env.py
+    Applies thrust (agent only), gravity and drag, caps speeds, and moves both bodies (semi-implicit
+    Euler). Then it resolves the agent-ball collision and the wall bounces, repeating those two
+    `cfg.solver_iterations` times so that contacts against walls settle without overlap.
     """
     state = state.copy()
 
