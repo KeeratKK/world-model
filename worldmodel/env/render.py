@@ -13,6 +13,7 @@ BALL_COLOR = (255, 150, 40)
 
 def render(state: State, cfg: PhysicsConfig, image_size: int = 64) -> np.ndarray:
     """Return a (image_size, image_size, 3) uint8 image. Row index is y and column index is x."""
+    
     scale = image_size / cfg.arena_size
     # World coordinates of each pixel's centre.
     ys, xs = (np.mgrid[0:image_size, 0:image_size] + 0.5) / scale

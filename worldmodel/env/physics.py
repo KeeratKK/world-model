@@ -56,6 +56,7 @@ class State:
 
 def random_state(rng: np.random.Generator, cfg: PhysicsConfig, max_ball_speed: float = 2.0) -> State:
     """Agent at rest and ball moving, at random non-overlapping positions."""
+
     min_gap = cfg.agent_radius + cfg.ball_radius + 1.0
     while True:
         agent_pos = rng.uniform(cfg.agent_radius, cfg.arena_size - cfg.agent_radius, size=2)
@@ -71,6 +72,7 @@ def step(state: State, action: int, cfg: PhysicsConfig) -> State:
     Applies thrust (agent only), gravity and drag, caps speeds, and moves both bodies (semi-implicit
     Euler). Then it resolves the agent-ball collision and the wall bounces, repeating those two
     `cfg.solver_iterations` times so that contacts against walls settle without overlap.
+    
     """
     state = state.copy()
 

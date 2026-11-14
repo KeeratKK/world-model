@@ -33,6 +33,8 @@ class PhysicsEnv(gym.Env):
         self.state = physics.step(self.state, int(action), self.cfg)
         self.t += 1
         truncated = self.t >= self.max_steps
+
+        # obs, reward, terminated, truncated, information
         return self.render(), 0.0, False, truncated, self._info()
 
     def render(self) -> np.ndarray:
