@@ -120,13 +120,9 @@ def main():
     logger = CSVLogger(run_dir / "metrics.csv")
     phys_cfg = PhysicsConfig(**load_manifest(cfg.data)["physics_config"])
 
-    # TODO 1. Seed everything (BEFORE building the model: its initial weights come from the global
-    #         RNG) and pick the device.
     seed_everything(cfg.seed)
     device = pick_device(cfg.device)
-    # TODO 2. Load the train and val splits, and turn them into tensors on the device. The whole
-    #         train split's states are ~6 MB, so they live on the GPU and sampling is pure indexing.
-    #         Fit the Normalizer on TRAIN only.
+
     train_states, train_actions = load_split_states(cfg.data, "train")
     val_states_np, val_actions_np = load_split_states(cfg.data, "val")
 
@@ -135,17 +131,10 @@ def main():
 
     normalizer = Normalizer.fit(train_states)
 
-    # TODO 3. Build the fixed validation windows with make_eval_windows (cfg.eval_horizon,
-    #         cfg.eval_stride) and package them the way validate() expects.
     s0, acts, gt = make_eval_windows(val_states_np, val_actions_np, cfg.eval_horizon, cfg.eval_stride)
     s0, acts = torch.from_numpy(s0).to(device), torch.from_numpy(acts).to(device)
     validation_windows = (s0, acts, gt)
-    # TODO 4. Build the model (build_model) and move it to the device. Optimizer: torch.optim.AdamW
-    #         with cfg.lr and cfg.weight_decay. LR schedule:
-    #         torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.steps), which decays the LR
-    #         smoothly to 0 over training. Small regression problems like this one often get their
-    #         last factor-of-2 in accuracy from the low-LR end of the schedule.
-    #         Also a torch.Generator seeded with cfg.seed for sample_windows.
+
     model = build_model(cfg.model, cfg.hidden, cfg.num_layers)
     model = model.to(device)
 
@@ -160,13 +149,6 @@ def main():
     )
 
     generator = torch.Generator().manual_seed(cfg.seed)
-
-    # TODO 5. The loop, for step in 1..cfg.steps:
-    #         - sample a batch of windows (cfg.window, cfg.batch_size), train_step, scheduler.step()
-    #         - keep the train losses since the last evaluation
-    #         - every cfg.eval_every steps (and on the last step): build a row dict with step,
-    #           the mean train loss since the last eval, the three validate() numbers, the current
-    #           LR (scheduler.get_last_lr()[0]) and elapsed seconds; logger.log(row); print it.
 
     start_time = time.time()
     prev_loss_batch = []
@@ -210,9 +192,6 @@ def main():
 
             prev_loss_batch = []
 
-
-
-    # TODO 6. save_checkpoint(run_dir / "model.pt", ...) at the end.
     save_checkpoint(run_dir / "model.pt", model, normalizer, cfg)
 
 
