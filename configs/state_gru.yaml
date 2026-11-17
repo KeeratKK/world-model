@@ -1,0 +1,11 @@
+# Step 3: GRU on the true state, trained on 32-step windows with teacher forcing.
+# Each window gives 32 predictions, so a batch of 64 windows trains on 64 x 32 = 2048
+# transitions per step (4x the MLP's 512).
+name: state_gru
+model: gru
+hidden: 256
+num_layers: 1
+window: 32
+batch_size: 64
+lr: 1e-3
+steps: 20000

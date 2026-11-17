@@ -1,0 +1,10 @@
+# Step 3: MLP on the true state, trained on single transitions.
+# Fields left out keep the StateTrainConfig defaults in scripts/train_state_model.py.
+name: state_mlp
+model: mlp
+hidden: 256
+num_layers: 3
+window: 1
+batch_size: 512
+lr: 1e-3
+steps: 20000

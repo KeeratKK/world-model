@@ -15,6 +15,7 @@ dependencies = [
     "matplotlib",
     "imageio",
     "tqdm",
+    "pyyaml",
 ]
 
 [project.optional-dependencies]

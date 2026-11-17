@@ -5,18 +5,26 @@ from __future__ import annotations
 import numpy as np
 
 from worldmodel.data.episodes import Episode
-from worldmodel.env.physics import NUM_ACTIONS
+from worldmodel.env.physics import NUM_ACTIONS, PhysicsConfig
 
 # Slack (px) added to the radius sum when deciding that the agent and ball are touching.
 CONTACT_SLACK = 0.5
 
 
+def contact_mask_from_states(states: np.ndarray, cfg: PhysicsConfig) -> np.ndarray:
+    """(...,) bool from (..., 8) states: True where the agent and the ball are touching.
+
+    Works on one episode (T+1, 8) or a batch (N, T+1, 8); `...` means "any leading dimensions".
+    """
+    
+    dist = np.linalg.norm(states[..., 0:2] - states[..., 4:6], axis=-1)
+    return dist < cfg.agent_radius + cfg.ball_radius + CONTACT_SLACK
+
+
 def contact_mask(ep: Episode) -> np.ndarray:
     """(T+1,) bool: True on frames where the agent and the ball are touching."""
 
-    s, cfg = ep.states, ep.cfg
-    dist = np.linalg.norm(s[:, 0:2] - s[:, 4:6], axis=1)
-    return dist < cfg.agent_radius + cfg.ball_radius + CONTACT_SLACK
+    return contact_mask_from_states(ep.states, ep.cfg)
 
 
 def contact_onsets(ep: Episode) -> np.ndarray:
