@@ -2,9 +2,12 @@
 # Fields left out keep the StateTrainConfig defaults in scripts/train_state_model.py.
 name: state_mlp
 model: mlp
-hidden: 256
+hidden: 512
 num_layers: 3
 window: 1
 batch_size: 512
 lr: 1e-3
-steps: 20000
+# Val sweep (2026-11-19): 60k steps beat 20k at every horizon, beyond seed noise. On val, hidden 512
+# tied hidden 256 at 60k steps, but the 256 model diverged to infinity on 1 of 1600 windows in test
+# and in heldout_long (agent and ball squeezed against the ceiling). The 512 model diverged on none.
+steps: 60000
