@@ -1,4 +1,4 @@
-"""Step 4: training objective for the tokenizer (autoencoder now; VQ terms are added later).
+"""Step 4: training objective for the tokenizer (autoencoder, then VQ-VAE at the bottom).
 
 Reconstruction loss (D22): MSE on the [-1, 1] scale, against a raw (unsquashed) decoder output.
 - MSE is the reconstruction term of the ELBO for a Gaussian decoder with fixed variance. It is a
@@ -44,5 +44,57 @@ def train_step(model: nn.Module, optimizer: torch.optim.Optimizer, x: torch.Tens
 
     loss.backward()
     optimizer.step()
-    
+
     return loss.item()
+
+
+# --- VQ-VAE (paper eq. 3) ---
+
+def vqvae_loss(
+    out: torch.Tensor, x: torch.Tensor, vq_losses: dict[str, torch.Tensor], beta: float = 0.25
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Total VQ-VAE loss = reconstruction + codebook + beta * commitment.
+
+    out:       raw decoder output (B, 3, H, W), [-1, 1] scale
+    x:         frames in [0, 1]
+    vq_losses: the quantizer's unweighted {"codebook", "commitment"} terms
+    beta:      commitment weight; 0.25 as in the paper (it reports results robust over 0.1-2.0)
+
+    returns: (total, parts)
+        total: scalar tensor with gradients, for .backward()
+        parts: plain floats {"loss", "recon", "codebook", "commitment"} for logging, where
+               "loss" is the total and "commitment" is the UNWEIGHTED term
+
+    Why beta only on commitment: the codebook term trains the codes, the commitment term trains
+    the encoder. The stop-gradients split them so the two sides can be weighted separately, and
+    the paper keeps the codes moving at full speed while holding the encoder back more gently.
+    """
+
+    reconstruction = reconstruction_loss(out, x)
+    total_loss = reconstruction + vq_losses["codebook"] + beta * vq_losses["commitment"]
+
+    parts = {
+        "loss": total_loss.item(),
+        "recon": reconstruction.item(),
+        "codebook": vq_losses["codebook"].item(),
+        "commitment": vq_losses["commitment"].item()
+    }
+
+    return total_loss, parts
+
+
+def vqvae_train_step(
+    model: nn.Module, optimizer: torch.optim.Optimizer, x: torch.Tensor, beta: float = 0.25
+) -> dict[str, float]:
+    """One gradient update of a VQVAE on frames in [0, 1]. Returns vqvae_loss's `parts` dict."""
+
+    model.train()
+    optimizer.zero_grad()
+
+    out, _, vq_losses = model(x)
+    total_loss, parts = vqvae_loss(out, x, vq_losses, beta)
+
+    total_loss.backward()
+    optimizer.step()
+
+    return parts
