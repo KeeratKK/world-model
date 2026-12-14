@@ -1,0 +1,10 @@
+# Step 4: plain conv autoencoder (D22 loss, D23 architecture).
+# Fields left out keep the AutoencoderTrainConfig defaults in scripts/train_autoencoder.py.
+name: autoencoder
+latent_dim: 64
+base_channels: 32
+batch_size: 64
+lr: 1e-3
+# runs/loss_comparison/ reached ball IoU ~0.99 by 8000 steps at batch 64; 20k gives headroom.
+steps: 20000
+eval_every: 1000

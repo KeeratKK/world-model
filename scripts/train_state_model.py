@@ -9,7 +9,6 @@ model.pt (weights + normalizer + config; this is what scripts/eval_state_models.
 """
 
 import argparse
-import csv
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -24,6 +23,7 @@ from worldmodel.data.transitions import load_split_states, sample_windows
 from worldmodel.env.physics import PhysicsConfig
 from worldmodel.eval.horizon import horizon_curves, make_eval_windows
 from worldmodel.models.state_dynamics import build_model, rollout
+from worldmodel.training.csv_logger import CSVLogger
 from worldmodel.training.device import pick_device, seed_everything
 from worldmodel.training.state_losses import loss_fn, train_step
 
@@ -54,23 +54,6 @@ def parse_config() -> StateTrainConfig:
     p.add_argument("overrides", nargs="*", help="key=value pairs that override the file")
     a = p.parse_args()
     return load_config(StateTrainConfig, a.config, a.overrides)
-
-
-class CSVLogger:
-    """Appends one row per call to a CSV file. The first row's keys become the header."""
-
-    def __init__(self, path: Path):
-        self.path, self.fields = path, None
-
-    def log(self, row: dict) -> None:
-        new = self.fields is None
-        if new:
-            self.fields = list(row)
-        with self.path.open("w" if new else "a", newline="") as f:
-            w = csv.DictWriter(f, self.fields)
-            if new:
-                w.writeheader()
-            w.writerow(row)
 
 
 def save_checkpoint(path: Path, model, norm: Normalizer, cfg: StateTrainConfig) -> None:
