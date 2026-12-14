@@ -1,4 +1,4 @@
-"""Step 4: look past the mean metrics of a trained autoencoder.
+"""Step 4: look past the mean metrics of a trained tokenizer (autoencoder or VQ-VAE).
 
 Usage:
     python scripts/inspect_recon.py runs/autoencoder
@@ -11,9 +11,12 @@ Scores EVERY frame of a split (not the training-time val subset) and writes to <
                         (middle), |error| amplified 8x (bottom)
     worst_ball.json     those frames with their episode, time step and true state, plus mean
                         ball IoU grouped by situation (touching the agent / near a wall / free)
+    codes.json          VQ-VAE only: code usage over the whole split, and how the cells split
+                        between background-only and object codes
 """
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 
@@ -24,17 +27,24 @@ from PIL import Image
 from worldmodel.data.frames import frames_to_float, load_split_frames
 from worldmodel.data.transitions import load_split_states
 from worldmodel.env.physics import PhysicsConfig
+from worldmodel.eval.codebook import code_usage
 from worldmodel.eval.recon import OBJECTS, palette_classes
-from worldmodel.models.autoencoder import ConvAutoencoder, to_image
+from worldmodel.models.autoencoder import to_image
 from worldmodel.training.device import pick_device
 
 ERR_GAIN = 8  # error-row amplification, so small errors are visible
 
 
-def load_model(run_dir: Path, device) -> ConvAutoencoder:
+# scripts/ is not a package: load the training script by path to reuse its config and builder.
+_spec = importlib.util.spec_from_file_location("train_autoencoder", Path(__file__).parent / "train_autoencoder.py")
+train_script = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(train_script)
+
+
+def load_model(run_dir: Path, device):
     ckpt = torch.load(run_dir / "model.pt", map_location=device)
-    cfg = ckpt["config"]
-    model = ConvAutoencoder(latent_dim=cfg["latent_dim"], base_channels=cfg["base_channels"])
+    cfg = train_script.AutoencoderTrainConfig(**ckpt["config"])  # old checkpoints lack `model`: defaults to "ae"
+    model = train_script.build_model(cfg)
     model.load_state_dict(ckpt["model"])
     return model.to(device).eval()
 
@@ -56,11 +66,19 @@ def score(model, frames_u8: torch.Tensor, chunk: int = 500):
     regions = ["background", "object_interior", "object_edge"]
     hist = {r: torch.zeros(256, dtype=torch.long) for r in regions}
     class_flips = 0
+    all_idx, obj_cell = [], []
     for i in range(0, len(frames_u8), chunk):
         x = frames_to_float(frames_u8[i : i + chunk])
-        recon = to_image(model(x))
+        out = model(x)
+        if isinstance(out, tuple):
+            out, idx, _ = out
+            all_idx.append(idx.cpu())
+        recon = to_image(out)
         ct, cp = palette_classes(x), palette_classes(recon)
         class_flips += (ct != cp).sum().item()
+        if all_idx:  # does each 8x8 cell contain any object pixel?
+            B, H, W = ct.shape
+            obj_cell.append((ct > 0).view(B, H // 8, 8, W // 8, 8).any(4).any(2).cpu())
         for name, k in OBJECTS.items():
             p, t = cp == k, ct == k
             inter, union = (p & t).sum((1, 2)).float(), (p | t).sum((1, 2)).float()
@@ -72,7 +90,21 @@ def score(model, frames_u8: torch.Tensor, chunk: int = 500):
         masks = {"background": (ct == 0) & ~edge, "object_interior": (ct > 0) & ~edge, "object_edge": edge}
         for r, m in masks.items():
             hist[r] += torch.bincount(err[m].cpu(), minlength=256)
-    return {k: torch.cat(v).numpy() for k, v in ious.items()}, hist, class_flips
+    codes = (torch.cat(all_idx), torch.cat(obj_cell)) if all_idx else None
+    return {k: torch.cat(v).numpy() for k, v in ious.items()}, hist, class_flips, codes
+
+
+def summarize_codes(idx: torch.Tensor, obj: torch.Tensor, num_codes: int) -> dict:
+    """Usage overall, and separately for background-only cells and cells with an object."""
+    counts = torch.bincount(idx.flatten(), minlength=num_codes)
+    top = counts.argsort(descending=True)[:10]
+    return {
+        "all_cells": code_usage(idx, num_codes),
+        "background_cells": code_usage(idx[~obj], num_codes),
+        "object_cells": code_usage(idx[obj], num_codes),
+        "share_of_cells_with_object": float(obj.float().mean()),
+        "top10_codes": [{"code": int(c), "share": float(counts[c] / counts.sum())} for c in top],
+    }
 
 
 def summarize_hist(h: torch.Tensor) -> dict:
@@ -100,7 +132,7 @@ def situation(state: np.ndarray, phys: PhysicsConfig) -> dict:
 
 def save_worst_grid(path: Path, model, frames: torch.Tensor, scale: int = 4) -> None:
     with torch.no_grad():
-        recon = to_image(model(frames))
+        recon = to_image(train_script.reconstruct(model, frames))
     err = ((recon - frames).abs() * ERR_GAIN).clamp(0, 1)
     rows = [frames, recon, err]
     n, _, h, w = frames.shape
@@ -135,7 +167,11 @@ def main():
     flat_states = states.reshape(-1, 8)
     phys = PhysicsConfig()
 
-    ious, hist, flips = score(model, frames)
+    ious, hist, flips, codes = score(model, frames)
+    if codes is not None:
+        code_stats = summarize_codes(*codes, model.num_codes)
+        (out / "codes.json").write_text(json.dumps(code_stats, indent=2))
+        print(json.dumps(code_stats, indent=2))
 
     pix = {r: summarize_hist(h) for r, h in hist.items()}
     pix["palette_class_flips"] = flips

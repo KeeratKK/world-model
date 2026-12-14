@@ -1,0 +1,16 @@
+# Step 4: VQ-VAE + dead-code restarts. Identical to configs/vqvae.yaml (the collapsed baseline:
+# 10 of 512 codes used) except for the restart settings, so the comparison isolates that change.
+# A code unused for `dead_after` steps is moved onto an encoder output sampled with probability
+# proportional to its quantization error (k-means++ style); no restarts after `restart_until`.
+name: vqvae_restart
+model: vqvae
+num_codes: 512
+beta: 0.25
+dead_after: 100
+restart_until: 0.85
+latent_dim: 64
+base_channels: 32
+batch_size: 64
+lr: 1e-3
+steps: 20000
+eval_every: 1000

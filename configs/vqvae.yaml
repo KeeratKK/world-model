@@ -1,0 +1,14 @@
+# Step 4: VQ-VAE baseline (agreed 2026-12-14): K = 512 codes of size 64, default codebook init,
+# codebook learned through its loss term (not EMA), beta = 0.25 (paper eq. 3).
+# Same encoder/decoder and training budget as configs/autoencoder.yaml, so the two compare directly.
+# Fields left out keep the AutoencoderTrainConfig defaults in scripts/train_autoencoder.py.
+name: vqvae
+model: vqvae
+num_codes: 512
+beta: 0.25
+latent_dim: 64
+base_channels: 32
+batch_size: 64
+lr: 1e-3
+steps: 20000
+eval_every: 1000

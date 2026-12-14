@@ -100,3 +100,61 @@ def test_a_blank_reconstruction_loses_both_objects(val_x):
     assert m["agent_missing"] == pytest.approx(1.0) and m["ball_missing"] == pytest.approx(1.0)
     assert m["agent_iou"] == pytest.approx(0.0) and m["ball_iou"] == pytest.approx(0.0)
     assert m["val_loss"] > 0
+
+
+# --- VQ-VAE models (forward returns (out, indices, losses)) ---
+
+from worldmodel.eval.codebook import code_usage  # noqa: E402
+
+VQ_KEYS = KEYS | {"val_codebook", "val_commitment", "codes_used", "usage_fraction", "perplexity"}
+
+
+class FakeVQ(nn.Module):
+    """Shifted reconstruction, content-dependent tokens, and loss terms that differ per chunk.
+
+    Each frame's 64 tokens are a deterministic function of the frame, so the expected usage can
+    be computed on the whole set. The loss terms are the chunk's mean brightness, so a plain
+    average of per-chunk values is wrong when the chunks have unequal sizes.
+    """
+
+    num_codes = 20
+
+    def __init__(self):
+        super().__init__()
+        self.unused = nn.Parameter(torch.zeros(1))
+
+    def tokens(self, x):
+        k = (x.sum((1, 2, 3)) * 7).long() % self.num_codes  # one code per frame...
+        cells = torch.arange(64).view(1, 8, 8) % 3  # ...plus 0-2 by cell position
+        return (k.view(-1, 1, 1) + cells) % self.num_codes
+
+    def forward(self, x):
+        out = preprocess(x).roll(2, dims=2) + 0.1 + 0 * self.unused
+        losses = {"codebook": x.mean() + 0 * self.unused, "commitment": 2 * x.mean() + 0 * self.unused}
+        return out, self.tokens(x), losses
+
+
+def test_vq_validate_adds_codebook_metrics_and_keeps_val_loss_as_recon(val_x):
+    model = FakeVQ()
+    m = train_script.validate(model, val_x, batch_size=5)
+    assert set(m) == VQ_KEYS
+    assert all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values())
+    assert isinstance(m["codes_used"], int)
+    with torch.no_grad():
+        out = model(val_x)[0]
+    assert m["val_loss"] == pytest.approx(reconstruction_loss(out, val_x).item(), rel=1e-5)
+
+
+def test_vq_validate_matches_a_whole_set_computation_for_any_chunk_size(val_x):
+    model = FakeVQ()
+    with torch.no_grad():
+        out, idx, _ = model(val_x)
+    expected = {
+        "val_codebook": val_x.mean().item(),
+        "val_commitment": 2 * val_x.mean().item(),
+        **code_usage(idx, FakeVQ.num_codes),
+    }
+    for bs in [1, 5, 13, 100]:
+        got = train_script.validate(model, val_x, batch_size=bs)
+        for k, v in expected.items():
+            assert got[k] == pytest.approx(v, rel=1e-5), f"{k} with batch_size={bs}"
