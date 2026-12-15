@@ -45,6 +45,9 @@ def sample_windows(
     Returns states (B, length+1, 8) and actions (B, length) on the same device. A window holds
     length+1 states because `length` actions each need a state before and after.
 
+    Only the first two axes are indexed, so `states` can be any (N, T+1, ...) tensor: step 5 passes
+    token grids (N, T+1, 8, 8) and gets (B, length+1, 8, 8) back (tests/test_tokens.py).
+
     - Episode and start time are uniform over all valid choices: every start from 0 up to the last
       one where the window still fits.
     - `length=1` gives single transitions (for the MLP); longer windows are sequences (for the GRU).
