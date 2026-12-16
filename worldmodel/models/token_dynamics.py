@@ -60,12 +60,8 @@ class TokenGRU(nn.Module):
     - `forward_embedded` must let gradients reach `z` (needed for straight-through feedback).
 
     Hints:
-    - Scale of the input. The trained codebook vectors have norm ~6.7 on real tokens, and the
-      flattened input is far from zero-mean (per-dimension |mean| ~0.63 vs std ~0.34, because
-      background codes dominate). Measured 2026-12-15 on 50 train episodes. A GRU's gates are
-      sigmoids and tanhs: think about what a large, shifted input does to them at init. Options:
-      a LayerNorm on the flattened input, or a Linear projection down to `hidden` first (which is
-      your option (c) from the discussion, made explicit). Either is fine; say why you chose it.
+    - Scale of the input: see `fit_input_stats`. (The original hint here suggested LayerNorm; that
+      was wrong, it collapsed the model. See the note above `fit_input_stats`.)
     - The head maps hidden -> 8*8*K numbers; reshape to (B, L, 8, 8, K). With K = 512 that is
       32,768 outputs per step: the head is most of the parameter count. That is expected.
     - Reuse StateGRU's pattern (worldmodel/models/state_dynamics.py): one-hot actions, batch_first.
@@ -99,10 +95,11 @@ class TokenGRU(nn.Module):
         self.num_actions = num_actions
         self.input_mode = input_mode
 
-        # LayerNorm -> Linear -> GRU
-        # LayerNorm first recenters and rescales numbers in the frame's flattened vectors so GRU's gates are not over saturated
-        # Linear layer just reduces parameters through a projection
-        self.input_norm = nn.LayerNorm(GRID * GRID * D)
+        # center (fixed train stats) -> Linear -> GRU
+        # Centering removes the part of the input that is the same in every frame (the background) which
+        # otherwise acts like a huge bias that Adam grows until the GRU's gates saturate
+        self.register_buffer("input_mean", torch.zeros(GRID * GRID * D))
+        self.register_buffer("input_scale", torch.ones(()))
         self.input_proj = nn.Linear(GRID * GRID * D, hidden)
         self.gru = nn.GRU(
             hidden + num_actions,
@@ -117,6 +114,28 @@ class TokenGRU(nn.Module):
         """(B, L, 8, 8) int64 -> (B, L, 8, 8, D): each token replaced by its row of input_table."""
         return self.input_table[tokens]
 
+    @torch.no_grad()
+    def fit_input_stats(self, tokens: torch.Tensor, max_frames: int = 20000, seed: int = 0) -> None:
+        """Set input_mean (per dimension) and input_scale (one number) from TRAIN token grids.
+
+        tokens: (..., 8, 8) int64, e.g. the whole train split (E, T+1, 8, 8). A seeded random sample
+                of `max_frames` frames is enough (the mean of 4096 numbers over 20k frames is stable)
+                and keeps memory small (20k x 4096 floats = 330 MB).
+
+        In "learned" mode the table keeps changing during training, so stats fitted at the start go
+        stale. Fine as a starting point; revisit when the ablation runs.
+        """
+
+        frames = tokens.reshape(-1, GRID, GRID)
+        n = min(max_frames, frames.shape[0])
+
+        idx = torch.randperm(frames.shape[0], generator=torch.Generator().manual_seed(seed))[:n]
+        z = self.embed(frames[idx.to(frames.device)]).reshape(n, -1).float()  # (n, 4096)
+        mean = z.mean(dim=0)
+
+        self.input_mean.copy_(mean)
+        self.input_scale.copy_((z - mean).std())
+
     def forward_embedded(self, z: torch.Tensor, a: torch.Tensor, h=None) -> tuple[torch.Tensor, torch.Tensor]:
         """z (B, L, 8, 8, D) float, a (B, L) int64 -> logits (B, L, 8, 8, K), h."""
 
@@ -124,7 +143,7 @@ class TokenGRU(nn.Module):
 
         z = z.reshape(B, L, GRID * GRID * D)
         x = self.input_proj(
-            self.input_norm(z)
+            (z - self.input_mean) / self.input_scale
         )
 
         onehot_action = nn.functional.one_hot(a, num_classes=self.num_actions).float()

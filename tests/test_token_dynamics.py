@@ -194,3 +194,63 @@ def test_can_memorize_a_few_sequences(mode):
         opt.step()
     acc = (logits.argmax(-1) == seq[:, 1:]).float().mean().item()
     assert acc > 0.98, f"accuracy {acc:.3f} after 400 steps"
+
+
+# ---- input centering (fit_input_stats) -----------------------------------------------------------
+
+
+def frames_with_constant_background(n=500, seed=0):
+    """Mostly code 0 everywhere (the 'background'), a few random codes in random cells (the 'objects')."""
+    g = torch.Generator().manual_seed(seed)
+    tokens = torch.zeros(n, GRID, GRID, dtype=torch.int64)
+    for i in range(n):
+        cells = torch.randint(GRID * GRID, (3,), generator=g)
+        tokens[i].view(-1)[cells] = torch.randint(1, K, (3,), generator=g)
+    return tokens
+
+
+def test_input_stats_start_as_identity_and_are_buffers():
+    model = make()
+    assert torch.equal(model.input_mean, torch.zeros(GRID * GRID * D))
+    assert model.input_scale.item() == 1.0
+    params = list(model.parameters())
+    assert not any(p is model.input_mean or p is model.input_scale for p in params)
+    assert {"input_mean", "input_scale"} <= set(model.state_dict())
+
+
+def test_fit_input_stats_centers_and_scales_the_input():
+    model = make()
+    tokens = frames_with_constant_background()
+    model.fit_input_stats(tokens)
+    z = model.embed(tokens).reshape(len(tokens), -1)
+    x = (z - model.input_mean) / model.input_scale
+    assert x.mean(0).abs().max() < 1e-4, "every input dimension has mean ~0 on the fitted frames"
+    assert x.std().item() == pytest.approx(1.0, rel=1e-3), "one global scale: overall std ~1"
+    # one scale, not one per dimension: dimensions keep their relative spread
+    per_dim = x.std(0)
+    assert per_dim.max() / per_dim[per_dim > 0].min() > 2
+
+
+def test_fit_input_stats_removes_the_constant_background():
+    """A frame that is all background maps to an input far smaller than before centering."""
+    model = make()
+    tokens = frames_with_constant_background()
+    background = torch.zeros(1, GRID, GRID, dtype=torch.int64)
+    raw = model.embed(background).reshape(-1)
+    model.fit_input_stats(tokens)
+    centered = (raw - model.input_mean) / model.input_scale
+    assert centered.norm() < 0.5 * (raw / model.input_scale).norm()
+
+
+def test_fit_input_stats_is_seeded_and_saved_with_the_model():
+    tokens = frames_with_constant_background(n=3000)
+    a, b = make(), make()
+    a.fit_input_stats(tokens, max_frames=1000, seed=3)
+    b.fit_input_stats(tokens, max_frames=1000, seed=3)
+    torch.testing.assert_close(a.input_mean, b.input_mean)
+    c = make()
+    c.load_state_dict(a.state_dict())
+    torch.testing.assert_close(c.input_mean, a.input_mean)
+    torch.testing.assert_close(c.input_scale, a.input_scale)
+    tok, act = batch()
+    torch.testing.assert_close(c(tok, act)[0], a(tok, act)[0])

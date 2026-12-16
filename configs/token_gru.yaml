@@ -1,0 +1,14 @@
+# Step 5, stage 1: GRU over frozen-codebook token grids, teacher forcing (design 2026-12-15).
+# Same window and batch as the state GRU (32 x 64 = 2048 predicted frames per step), so step 3 vs
+# step 5 differs in the input, not in how sequences are cut. Each predicted frame is 64 cells x
+# 512 codes; the head (hidden -> 32,768) is ~82% of the parameters.
+name: token_gru
+input_mode: codebook
+hidden: 512
+num_layers: 1
+window: 32
+batch_size: 64
+lr: 1e-3
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
