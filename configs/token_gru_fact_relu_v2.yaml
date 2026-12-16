@@ -1,0 +1,18 @@
+# Step 5: the best head on v1 (factorized + ReLU: val chg 0.386, obj 0.332, but train chg 0.715, so
+# still memorizing) trained on data/v2: 10x the train episodes (10,000), val/test identical to v1.
+# Same steps, so each train frame is seen ~20 times instead of ~200.
+data: data/v2
+tokens: data/v2_tokens
+name: token_gru_fact_relu_v2
+input_mode: codebook
+hidden: 512
+num_layers: 1
+head: factorized
+head_dim: 64
+head_act: relu
+window: 32
+batch_size: 64
+lr: 1e-3
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000

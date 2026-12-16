@@ -79,7 +79,8 @@ def load_split(cfg: TokenTrainConfig, split: str, device) -> tuple[torch.Tensor,
     states, actions = load_split_states(cfg.data, split)
     check_aligned(tokens, actions)
     states = torch.from_numpy(states).double()  # float64 so the masks match the renderer exactly
-    obj = object_cell_masks(states).any(dim=-3)
+    # in blocks of episodes: on a 10x train split, one call would hold several GB of float64 intermediates
+    obj = torch.cat([object_cell_masks(states[i : i + 1000]).any(dim=-3) for i in range(0, len(states), 1000)])
     return torch.from_numpy(tokens).to(device), torch.from_numpy(actions).to(device), obj.to(device)
 
 

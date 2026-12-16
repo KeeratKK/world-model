@@ -2,6 +2,10 @@
 
 Usage: python scripts/collect_data.py --seed 0 --out data/v1
        python scripts/collect_data.py --seed 0 --out data/tiny --scale 0.01   # quick smoke run
+       python scripts/collect_data.py --seed 0 --out data/v2 --train-episodes 10000
+
+--train-episodes changes only the train split's size. Seeds are base + split offset + index, so with
+the same base seed the first 1000 train episodes and every other split are identical to data/v1.
 """
 
 import argparse
@@ -32,6 +36,8 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("data/v1"))
     parser.add_argument("--steps", type=int, default=200, help="steps per episode")
     parser.add_argument("--scale", type=float, default=1.0, help="multiply every split's size by this")
+    parser.add_argument("--train-episodes", type=int, default=None,
+                        help="override the train split's episode count (after --scale); must be < 1M")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -51,6 +57,10 @@ def main():
 
     for name, spec in DEFAULT_SPLITS.items():
         spec = replace(spec, num_episodes=max(1, round(spec.num_episodes * args.scale)))
+        if name == "train" and args.train_episodes is not None:
+            if not 0 < args.train_episodes < 1_000_000:
+                raise SystemExit("--train-episodes must be in (0, 1M): train seeds would reach val's offset")
+            spec = replace(spec, num_episodes=args.train_episodes)
         files = []
         for seed in tqdm(episode_seeds(args.seed, spec), desc=name):
             ep = collect_episode(seed, args.steps, spec.hold_min, spec.hold_max, cfg)

@@ -20,6 +20,10 @@ Usage:
    - round trip: decode a fixed subset of the stored tokens and score it against the real frames
      with object_metrics: should match the check 1 numbers (val: IoU ~0.96, ~0.12 px)
 4. Write <out>/manifest.json and <frozen>/manifest.json.
+
+Memory: frames are loaded `--episodes-per-chunk` episodes at a time (default 1000, ~2.5 GB of
+uint8), never a whole split, so a 10x train split (~25 GB of frames) exports on a 24 GB machine.
+The checks run on a fixed random subset of at most `VERIFY_EPISODES` episodes per split.
 """
 
 import argparse
@@ -36,7 +40,7 @@ import numpy as np
 import torch
 
 from worldmodel.data.episodes import load_manifest, split_paths
-from worldmodel.data.frames import frames_to_float, load_split_frames
+from worldmodel.data.frames import frames_to_float
 from worldmodel.eval.codebook import code_usage
 from worldmodel.eval.recon import object_metrics
 from worldmodel.models.autoencoder import to_image
@@ -53,6 +57,19 @@ VERIFY_SEED = 0
 ROUND_TRIP_FRAMES = 4000
 ALIGNMENT_SAMPLES = 64
 DEVICE_CHECK_FRAMES = 2000
+VERIFY_EPISODES = 1000
+
+
+def load_frames(paths: list[Path]) -> np.ndarray:
+    """uint8 (len(paths) * (T+1), 3, 64, 64), episode-major: load_split_frames for a list of files."""
+    out = None
+    for i, path in enumerate(paths):
+        with np.load(path, allow_pickle=False) as z:
+            f = z["frames"].transpose(0, 3, 1, 2)
+        if out is None:
+            out = np.empty((len(paths) * len(f), *f.shape[1:]), dtype=np.uint8)
+        out[i * len(f) : (i + 1) * len(f)] = f
+    return out
 
 
 def sha256(path: Path) -> str:
@@ -96,7 +113,8 @@ def encode_all(model, frames_u8: torch.Tensor, chunk: int) -> torch.Tensor:
 
 
 @torch.no_grad()
-def verify(model, cpu_model, data: str, split: str, frames: torch.Tensor, tokens: np.ndarray, chunk: int) -> dict:
+def verify(model, cpu_model, paths: list[Path], frames: torch.Tensor, tokens: np.ndarray, chunk: int) -> dict:
+    """paths, frames and tokens all describe the same episodes, in the same order (a subset of a split)."""
     E, T1 = tokens.shape[:2]
     flat = torch.from_numpy(tokens.reshape(-1, 8, 8).astype(np.int64))
     rng = np.random.default_rng(VERIFY_SEED)
@@ -108,7 +126,6 @@ def verify(model, cpu_model, data: str, split: str, frames: torch.Tensor, tokens
     cpu_tok = cpu_model.encode_indices(frames_to_float(frames[torch.from_numpy(idx).to(frames.device)].cpu()))
     device_agreement = float((cpu_tok == flat[idx]).float().mean())
 
-    paths = split_paths(data, split)
     mismatches = 0
     for _ in range(ALIGNMENT_SAMPLES):
         e, t = int(rng.integers(E)), int(rng.integers(T1))
@@ -135,6 +152,7 @@ def main():
     p.add_argument("--data", default="data/v1")
     p.add_argument("--out", type=Path, default=Path("data/v1_tokens"))
     p.add_argument("--chunk", type=int, default=10000)
+    p.add_argument("--episodes-per-chunk", type=int, default=1000)
     p.add_argument("--device", default="auto")
     a = p.parse_args()
 
@@ -148,16 +166,24 @@ def main():
     data_manifest = load_manifest(Path(a.data))
     splits = {}
     for split in data_manifest["splits"]:
-        frames = torch.from_numpy(load_split_frames(a.data, split)).to(device)
-        E = len(split_paths(a.data, split))
-        tok = encode_all(model, frames, a.chunk)
-        tokens = tok.numpy().astype(np.uint16).reshape(E, -1, 8, 8)
+        paths = split_paths(a.data, split)
+        E = len(paths)
+        parts = []
+        for start in range(0, E, a.episodes_per_chunk):
+            frames = torch.from_numpy(load_frames(paths[start : start + a.episodes_per_chunk])).to(device)
+            parts.append(encode_all(model, frames, a.chunk).numpy().astype(np.uint16))
+            del frames
+        tokens = np.concatenate(parts).reshape(E, -1, 8, 8)
         np.save(a.out / f"{split}.npy", tokens)
-        checks = verify(model, cpu_model, a.data, split, frames, tokens, a.chunk)
-        splits[split] = {"file": f"{split}.npy", "shape": list(tokens.shape), "dtype": "uint16",
-                         "code_usage": code_usage(tok, model.num_codes), "checks": checks}
-        print(f"[{split}] {tokens.shape} {checks}")
+
+        sub = np.sort(np.random.default_rng(VERIFY_SEED).choice(E, min(E, VERIFY_EPISODES), replace=False))
+        frames = torch.from_numpy(load_frames([paths[i] for i in sub])).to(device)
+        checks = verify(model, cpu_model, [paths[i] for i in sub], frames, tokens[sub], a.chunk)
         del frames
+        usage = code_usage(torch.from_numpy(tokens.reshape(-1, 8, 8).astype(np.int64)), model.num_codes)
+        splits[split] = {"file": f"{split}.npy", "shape": list(tokens.shape), "dtype": "uint16",
+                         "code_usage": usage, "checks": checks}
+        print(f"[{split}] {tokens.shape} {checks}")
 
     manifest = {
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -172,8 +198,15 @@ def main():
         "splits": splits,
     }
     (a.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    (a.frozen / "manifest.json").write_text(json.dumps(
-        {k: manifest[k] for k in ["created", "tokenizer", "git"]} | {"exported_to": str(a.out)}, indent=2))
+    # The frozen tokenizer's manifest keeps a record of EVERY export made with it (v1_tokens, v2_tokens, ...),
+    # instead of being overwritten by the latest one. An old single-export manifest is converted.
+    fpath = a.frozen / "manifest.json"
+    fman = json.loads(fpath.read_text()) if fpath.exists() else {}
+    exports = fman.get("exports") or ([{"created": fman["created"], "out": fman["exported_to"], "git": fman["git"]}]
+                                      if "exported_to" in fman else [])
+    exports = [e for e in exports if e["out"] != str(a.out)]
+    exports.append({"created": manifest["created"], "out": str(a.out), "data": str(a.data), "git": manifest["git"]})
+    fpath.write_text(json.dumps({"tokenizer": manifest["tokenizer"], "exports": exports}, indent=2))
     print(f"wrote {a.out}/manifest.json")
 
 
