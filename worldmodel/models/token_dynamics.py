@@ -47,6 +47,21 @@ class TokenGRU(nn.Module):
         hidden:     GRU hidden size.
         num_layers: GRU layers.
         input_mode: "codebook" (frozen table) or "learned" (fresh trainable table).
+        head:       "full" (default): Linear(hidden, 64*K), separate weights for every (cell, code).
+                    "factorized": Linear(hidden, 64*head_dim) gives each cell its own head_dim
+                    features, then ONE Linear(head_dim, K), shared by all 64 cells, maps features
+                    to code logits. Both Linears have biases.
+        head_dim:   features per cell for the factorized head (m).
+        head_act:   "none" or "relu", applied to the per-cell features of the factorized head
+                    (between the two Linears). Only "none" is valid with head="full".
+
+    Head (added 2026-12-15; runs/token_gru memorized: train chg 0.79 vs val 0.27, and the full head
+    is 16.8M of 20.5M parameters):
+    - `head_logits(out)`: GRU outputs (B, L, hidden) -> logits (B, L, 8, 8, K). forward_embedded
+      must use it, so the head can be tested on its own.
+    - The factorized head with head_act="none" is still affine in `out` (a rank-m version of the
+      full head); with "relu" it is not.
+    - Unknown head / head_act values, or head="full" with head_act="relu", raise ValueError.
 
     Requirements (tests/test_token_dynamics.py):
     - `self.input_table` is the (K, D) tensor `embed` looks rows up in.
@@ -74,6 +89,9 @@ class TokenGRU(nn.Module):
         num_layers: int = 1,
         input_mode: str = "codebook",
         num_actions: int = NUM_ACTIONS,
+        head: str = "full",
+        head_dim: int = 64,
+        head_act: str = "none",
     ):
         super().__init__()
 
@@ -88,6 +106,13 @@ class TokenGRU(nn.Module):
             self.input_table = nn.Parameter(torch.randn(K, D))
         else:
             raise ValueError(f"input_mode must be either codebook or learned, instead got {input_mode}")
+
+        if head not in ("full", "factorized"):
+            raise ValueError(f"head must be 'full' or 'factorized', got {head!r}")
+        if head_act not in ("none", "relu"):
+            raise ValueError(f"head_act must be 'none' or 'relu', got {head_act!r}")
+        if head == "full" and head_act != "none":
+            raise ValueError("head_act='relu' is only possible when head='factorized'")
 
         self.num_codes = K
         self.hidden = hidden
@@ -108,7 +133,15 @@ class TokenGRU(nn.Module):
             batch_first=True
         )
 
-        self.head = nn.Linear(hidden, GRID * GRID * K)
+        self.head_type = head
+        self.head_dim = head_dim
+        self.head_act = head_act
+
+        if head == "full":
+            self.head = nn.Linear(hidden, GRID * GRID * K)
+        else:
+            self.head_cells = nn.Linear(hidden, GRID * GRID * head_dim)
+            self.head_out = nn.Linear(head_dim, K)
 
     def embed(self, tokens: torch.Tensor) -> torch.Tensor:
         """(B, L, 8, 8) int64 -> (B, L, 8, 8, D): each token replaced by its row of input_table."""
@@ -136,6 +169,19 @@ class TokenGRU(nn.Module):
         self.input_mean.copy_(mean)
         self.input_scale.copy_((z - mean).std())
 
+    def head_logits(self, out: torch.Tensor) -> torch.Tensor:
+        B, L, _ = out.shape
+
+        if self.head_type == "full":
+            return self.head(out).reshape(B, L, GRID, GRID, self.num_codes)
+
+        output = self.head_cells(out).reshape(B, L, GRID, GRID, self.head_dim)
+
+        if self.head_act == "relu":
+            output = nn.functional.relu(output)
+
+        return self.head_out(output)
+
     def forward_embedded(self, z: torch.Tensor, a: torch.Tensor, h=None) -> tuple[torch.Tensor, torch.Tensor]:
         """z (B, L, 8, 8, D) float, a (B, L) int64 -> logits (B, L, 8, 8, K), h."""
 
@@ -150,7 +196,7 @@ class TokenGRU(nn.Module):
         x = torch.cat([x, onehot_action], dim=-1)
 
         output, h_n = self.gru(x, h)
-        logits = self.head(output).reshape(B, L, GRID, GRID, self.num_codes)
+        logits = self.head_logits(output)
 
         return logits, h_n
 

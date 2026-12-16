@@ -254,3 +254,105 @@ def test_fit_input_stats_is_seeded_and_saved_with_the_model():
     torch.testing.assert_close(c.input_scale, a.input_scale)
     tok, act = batch()
     torch.testing.assert_close(c(tok, act)[0], a(tok, act)[0])
+
+
+# ---- head options (full / factorized, none / relu) -----------------------------------------------
+
+M = 6  # head_dim in these tests
+
+
+def make_head(head="factorized", act="none", seed=0):
+    torch.manual_seed(seed)
+    return TokenGRU(codebook(), hidden=HIDDEN, head=head, head_dim=M, head_act=act)
+
+
+def n_params(model):
+    return sum(p.numel() for p in model.parameters())
+
+
+@pytest.mark.parametrize("head,act", [("full", "none"), ("factorized", "none"), ("factorized", "relu")])
+def test_head_shapes(head, act):
+    model = make_head(head, act)
+    tokens, a = batch()
+    logits, h = model(tokens, a)
+    assert logits.shape == (B, L, GRID, GRID, K) and h.shape == (1, B, HIDDEN)
+    out = torch.randn(B, L, HIDDEN)
+    assert model.head_logits(out).shape == (B, L, GRID, GRID, K)
+
+
+def test_default_head_is_the_full_head():
+    """Existing checkpoints and configs keep working: no head arguments = the full head."""
+    torch.manual_seed(0)
+    default = TokenGRU(codebook(), hidden=HIDDEN)
+    assert n_params(default) == n_params(make_head("full"))
+
+
+def test_factorized_parameter_count():
+    """Full head: hidden*64K + 64K. Factorized: hidden*64m + 64m (per-cell features) + m*K + K (ONE
+    shared map). 64 separate (m -> K) maps would add 63 * (m*K + K) more."""
+    full, fact = make_head("full"), make_head("factorized")
+    full_head = HIDDEN * 64 * K + 64 * K
+    fact_head = HIDDEN * 64 * M + 64 * M + M * K + K
+    assert n_params(full) - n_params(fact) == full_head - fact_head
+    assert n_params(make_head("factorized", "relu")) == n_params(fact), "ReLU adds no parameters"
+
+
+def test_forward_uses_head_logits():
+    model = make_head("factorized", "relu")
+    tokens, a = batch()
+    logits, _ = model(tokens, a)
+    z = model.embed(tokens)
+    x = model.input_proj((z.reshape(B, L, -1) - model.input_mean) / model.input_scale)
+    out, _ = model.gru(torch.cat([x, nn.functional.one_hot(a, 5).float()], -1))
+    torch.testing.assert_close(model.head_logits(out), logits)
+
+
+def test_shared_map_is_the_same_for_every_cell():
+    """Every cell's logits are (one shared m->K map) applied to that cell's m features, so the
+    logits of all 64 cells lie in the same (m+1)-dimensional affine subspace of R^K. With m < K-1,
+    the 64 x K matrix of centered logits has rank <= m. Separate maps per cell would not."""
+    for act in ("none", "relu"):
+        model = make_head("factorized", act)
+        logits = model.head_logits(torch.randn(1, 1, HIDDEN))[0, 0].reshape(64, K)
+        bias_free = logits - logits.mean(0, keepdim=True)
+        assert torch.linalg.matrix_rank(bias_free.double(), atol=1e-4).item() <= M
+
+
+@pytest.mark.parametrize("head", ["full", "factorized"])
+def test_linear_heads_are_affine(head):
+    model = make_head(head, "none")
+    o1, o2 = torch.randn(2, 1, 1, HIDDEN).unbind(0)
+    mix = model.head_logits(0.3 * o1 + 0.7 * o2)
+    torch.testing.assert_close(mix, 0.3 * model.head_logits(o1) + 0.7 * model.head_logits(o2))
+
+
+def test_relu_head_is_not_affine_and_relu_is_on_the_features_not_the_logits():
+    model = make_head("factorized", "relu")
+    o1, o2 = (3 * torch.randn(2, 1, 1, HIDDEN)).unbind(0)
+    mix = model.head_logits(0.3 * o1 + 0.7 * o2)
+    assert differs(mix, 0.3 * model.head_logits(o1) + 0.7 * model.head_logits(o2))
+    assert (model.head_logits(o1) < 0).any(), "logits must be able to go negative (ReLU before the shared map)"
+
+
+@pytest.mark.parametrize("head,act", [("tiny", "none"), ("factorized", "gelu"), ("full", "relu")])
+def test_bad_head_options_raise(head, act):
+    with pytest.raises(ValueError):
+        TokenGRU(codebook(), hidden=HIDDEN, head=head, head_dim=M, head_act=act)
+
+
+@pytest.mark.parametrize("act", ["none", "relu"])
+def test_factorized_head_can_memorize(act):
+    torch.manual_seed(0)
+    model = TokenGRU(codebook(), hidden=64, head="factorized", head_dim=16, head_act=act)
+    g = torch.Generator().manual_seed(1)
+    seq = torch.randint(K, (4, 5, GRID, GRID), generator=g)
+    a = torch.randint(5, (4, 4), generator=g)
+    opt = torch.optim.Adam(model.parameters(), lr=3e-3)
+    for _ in range(600):
+        logits, _ = model(seq[:, :-1], a)
+        loss = nn.functional.cross_entropy(logits.reshape(-1, K), seq[:, 1:].reshape(-1))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    acc = (logits.argmax(-1) == seq[:, 1:]).float().mean().item()
+    assert acc > 0.95, f"accuracy {acc:.3f} after 600 steps"

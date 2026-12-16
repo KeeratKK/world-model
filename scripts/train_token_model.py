@@ -6,8 +6,10 @@ Usage:
     python scripts/train_token_model.py --config configs/token_gru.yaml input_mode=learned name=token_gru_learned
 
 Writes to runs/<name>/: config.yaml, metrics.csv (one row per evaluation), copy_baseline.json
-(the copy-the-current-frame scores on the same val windows) and model.pt (weights incl. the
-frozen codebook buffer, config, tokenizer hash).
+(the copy-the-current-frame scores on the same val windows), model.pt (final weights incl. the
+frozen codebook buffer, config, tokenizer hash, step) and model_best.pt (the same, at the eval with
+the lowest val loss so far). metrics.csv also has tr_* columns: the same metrics on the first
+`train_eval_episodes` train episodes.
 
 Validation is teacher-forced, on fixed val windows of the training length (non-overlapping,
 `window` transitions each, 6 per episode). Rollout evaluation comes later, as its own script.
@@ -45,6 +47,9 @@ class TokenTrainConfig:
     input_mode: str = "codebook"  # "codebook" (frozen z_q) or "learned" (the ablation)
     hidden: int = 512
     num_layers: int = 1
+    head: str = "full"  # "full" (separate weights per cell and code) or "factorized" (per-cell features + shared map)
+    head_dim: int = 64  # features per cell for the factorized head
+    head_act: str = "none"  # "none" or "relu" between the factorized head's two Linears
     window: int = 32  # transitions per training window (same as the state GRU)
     batch_size: int = 64
     lr: float = 1e-3
@@ -53,6 +58,7 @@ class TokenTrainConfig:
     eval_every: int = 1000
     eval_chunk: int = 50  # val windows per forward pass (memory: logits are 128 KB per frame)
     warmup: int = 4  # first positions of a window, before h has seen enough frames to know velocity
+    train_eval_episodes: int = 100  # train episodes scored like val (tr_* columns), to see the overfitting gap
 
 
 def parse_config() -> TokenTrainConfig:
@@ -108,8 +114,9 @@ def copy_baseline(val: dict) -> dict:
     return counter.summary()
 
 
-def save_checkpoint(path: Path, model, cfg: TokenTrainConfig, tokenizer_sha256: str) -> None:
-    torch.save({"config": asdict(cfg), "model": model.state_dict(), "tokenizer_sha256": tokenizer_sha256}, path)
+def save_checkpoint(path: Path, model, cfg: TokenTrainConfig, tokenizer_sha256: str, step: int | None = None) -> None:
+    torch.save({"config": asdict(cfg), "model": model.state_dict(), "tokenizer_sha256": tokenizer_sha256,
+                "step": step}, path)
 
 
 @torch.no_grad()
@@ -176,8 +183,12 @@ def main():
     device = pick_device(cfg.device)
     tokenizer_sha256 = load_token_manifest(cfg.tokens)["tokenizer"]["sha256"]
 
-    train_tokens, train_actions, _ = load_split(cfg, "train", device)
+    train_tokens, train_actions, train_obj = load_split(cfg, "train", device)
     val = make_val_windows(*load_split(cfg, "val", device), cfg.window)
+    # The same windows and metrics on train episodes the model trains on: tr_* vs val shows overfitting
+    # in accuracy terms (train far above val = memorizing; both equal = a capacity limit).
+    n = cfg.train_eval_episodes
+    train_eval = make_val_windows(train_tokens[:n], train_actions[:n], train_obj[:n], cfg.window)
 
     baseline = copy_baseline(val)
     (run_dir / "copy_baseline.json").write_text(json.dumps(baseline, indent=2))
@@ -185,7 +196,8 @@ def main():
     print("copy baseline: " + " | ".join(f"{k} {v:.3f}" for k, v in baseline.items()))
 
     model = TokenGRU(load_codebook(cfg.tokenizer), hidden=cfg.hidden, num_layers=cfg.num_layers,
-                     input_mode=cfg.input_mode).to(device)
+                     input_mode=cfg.input_mode, head=cfg.head, head_dim=cfg.head_dim,
+                     head_act=cfg.head_act).to(device)
     model.fit_input_stats(train_tokens, seed=cfg.seed)  # centering stats from TRAIN only, saved with the model
     print(f"input centering: global scale {model.input_scale.item():.3f}")
     print(f"parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M")
@@ -204,6 +216,7 @@ def main():
 
     start_time = time.time()
     prev_loss_batch = []
+    best_val = float("inf")
     for step in range(1, cfg.steps + 1):
         token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.window, cfg.batch_size, generator)
 
@@ -214,11 +227,14 @@ def main():
 
         if step % cfg.eval_every == 0 or step == cfg.steps:
             val_metrics = validate(model, val, cfg.eval_chunk, cfg.warmup)
+            tr = validate(model, train_eval, cfg.eval_chunk, cfg.warmup)
+            train_metrics = {"tr_" + k.replace("val_", ""): v for k, v in tr.items()}  # tr_loss, tr_acc_*
 
             summary = {
                 "step": step,
                 "train_loss": float(np.mean(prev_loss_batch)),
                 **val_metrics,
+                **train_metrics,
                 "lr": lr_scheduler.get_last_lr()[0],
                 "time_s": time.time() - start_time
             }
@@ -232,6 +248,7 @@ def main():
                 f"all {summary['acc_all']:.3f} | "
                 f"obj {summary['acc_object']:.3f} | "
                 f"chg {summary['acc_changed']:.3f} (late {summary['acc_changed_late']:.3f}) | "
+                f"tr chg {summary['tr_acc_changed']:.3f} | "
                 f"lr {summary['lr']:.1e} | "
                 f"{summary['time_s']:5.0f}s",
                 flush=True,
@@ -239,7 +256,13 @@ def main():
 
             prev_loss_batch = []
 
-    save_checkpoint(run_dir / "model.pt", model, cfg, tokenizer_sha256)
+            # Best checkpoint by val loss (the objective). Saved as we go, so a run that overfits
+            # still leaves its best model behind, whenever it stops.
+            if summary["val_loss"] < best_val:
+                best_val = summary["val_loss"]
+                save_checkpoint(run_dir / "model_best.pt", model, cfg, tokenizer_sha256, step=step)
+
+    save_checkpoint(run_dir / "model.pt", model, cfg, tokenizer_sha256, step=cfg.steps)
 
 
 if __name__ == "__main__":

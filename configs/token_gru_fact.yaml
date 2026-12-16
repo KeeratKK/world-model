@@ -1,0 +1,16 @@
+# Step 5 head ablation: factorized head (per-cell 64 features from h, then ONE shared Linear(64, 512)),
+# head_act=none. Everything else as configs/token_gru.yaml, whose full head memorized the training
+# episodes (train chg 0.79 vs val 0.27). Head params ~2.1M instead of 16.8M.
+name: token_gru_fact
+input_mode: codebook
+hidden: 512
+num_layers: 1
+head: factorized
+head_dim: 64
+head_act: none
+window: 32
+batch_size: 64
+lr: 1e-3
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
