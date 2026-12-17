@@ -85,7 +85,8 @@ flowchart LR
 - Environment + dataset (10,000 training episodes; val/test/held-out splits by whole episode)
 - State-based baselines (MLP, GRU): one-step error ~0.05 px; collisions dominate long-horizon error
 - VQ-VAE tokenizer: ball never lost, 0.12 px position error, all 512 codes used
-- Token GRU + rollout evaluation on val/test
+- Token GRU + rollout evaluation on val/test/held-out
+- Multi-step training for the token GRU: self-corrupted context (replicated over 2 seeds)
 
 **Rollout results** (val, median position error in px, ball, *k* steps after the burn-in)
 
@@ -94,15 +95,26 @@ flowchart LR
 | object never moves | 1.12 | 7.95 | 12.8 | 17.2 |
 | state GRU (sees true state) | 0.09 | 1.94 | 5.81 | 12.6 |
 | state MLP (sees true state) | 0.03 | 0.34 | 1.70 | 6.88 |
-| **token GRU (pixels only)** | 0.33 | 1.76 | 4.31 | 9.31 |
+| token GRU, teacher-forced (pixels only) | 0.33 | 1.76 | 4.31 | 9.31 |
+| **token GRU + self-corruption (pixels only)** | 0.33 | 1.58 | 3.90 | 8.98 |
 | tokenizer floor (perfect tokens) | 0.19 | 0.18 | 0.18 | 0.18 |
 
 The token GRU learns real dynamics from pixels alone and lands in the same range as the
 state-based models. (The two GRUs had different training budgets, so this isn't a clean
 "tokens beat states" claim.)
 
-<!-- GIF: horizon curves plot, e.g. ![Horizon curves](assets/horizon.png) -->
-*Plot coming soon: error vs horizon for all methods*
+![Horizon curves](assets/horizon.png)
+
+*Median position error vs steps ahead, for the agent (top) and the ball (bottom), on val, test
+and the two held-out sets (log scale).*
+
+![Real vs imagined rollout](assets/rollout_median.gif)
+
+*A typical test rollout (the window closest to the median error, not hand-picked). Left: the real
+episode. Then each model, given 8 real frames and the same actions, imagines 50 frames with no
+simulator. Diff panels: green = a real object the model missed, magenta = drawn in the wrong place.
+Objects stay sharp (discrete tokens don't blur), and the first ~10 steps are close to exact;
+errors come from wrong positions after bounces and collisions.*
 
 **What didn't work (and what I learned)**
 - **Codebook collapse:** the default init made encoder outputs ~16× smaller than the codes, so
@@ -116,11 +128,19 @@ state-based models. (The two GRUs had different training budgets, so this isn't 
   "background", so objects vanished from 84–97% of rollouts. It seems the objective rewards
   blanking out what it can't pin down. A matched control (same everything, teacher-forced)
   recovered fully, which rules out the learning rate. It also showed that more teacher-forced
-  training doesn't improve rollouts, so the drift has to be fixed some other way. Next I'm trying noise on the true context instead,
-  which keeps the target reachable.
+  training doesn't improve rollouts, so the drift has to be fixed some other way.
+
+**What worked instead**
+- **Self-corrupted context:** keep teacher forcing (the target is always the true next frame), but
+  swap a random fraction of the input cells for the model's own 2-step-ahead predictions. The
+  corruption looks like the model's real mistakes, and it can't spiral because it never goes more
+  than 2 steps deep. Against a twin control (same windows, no corruption), it cut the ball's
+  error at 25 steps by ~8–10% on val and test, on both seeds, with fewer divergent rollouts and
+  the ball vanishing 3–9× less often. The cost is a slightly worse one-step loss. It does **not**
+  fix collisions: long-horizon error in windows with a ball–agent contact is unchanged. That is
+  the target for the transformer.
 
 **Next**
-- Robustness to imperfect context (noise on input tokens)
 - Causal transformer over interleaved frame and action tokens
 - Playable demo: arrow keys drive the model, no simulator
 - Planning in imagination: push the ball into a goal using only the model
