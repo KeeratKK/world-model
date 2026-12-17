@@ -44,7 +44,8 @@ def train_step(
     actions: torch.Tensor, 
     burn_in: int | None = None, 
     p: float = 0.0, 
-    generator: torch.Generator | None = None
+    generator: torch.Generator | None = None,
+    corrupt_max_rate: float = 0.0
 ) -> float:
     """One gradient update on one batch. Returns the loss as a plain Python float, for logging."""
 
@@ -53,6 +54,8 @@ def train_step(
 
     if burn_in is None:
         loss, _ = loss_fn(model, tokens, actions)
+    elif corrupt_max_rate > 0:
+        loss, _ = corrupted_loss(model, tokens, actions, burn_in, corrupt_max_rate, generator)
     else:
         loss, _ = feedback_loss(model, tokens, actions, burn_in, p, generator)
 
@@ -160,10 +163,31 @@ def corrupted_loss(
 
     max_rate = 0 marks nothing, so the result must equal loss_fn on the same window (the random
     numbers are still drawn).
-
-    Hints:
-    - Write the "prediction of frame t at position t" shift once (a small helper or one torch.cat).
-    - torch.where(mask, shifted_predictions, true_inputs) builds each corrupted input.
     """
 
-    raise NotImplementedError
+    def shift_to_frames(preds: torch.Tensor, inputs: torch.Tensor) -> torch.Tensor:
+        # keeps position 0 (since it has no prediction) and shifts the predictions forward by one timestep
+        return torch.cat([inputs[:, :1], preds[:, :-1]], dim=1)
+
+    inputs, targets = tokens[:, :-1], tokens[:, 1:]
+    B, L, dim1, dim2 = inputs.shape
+
+    # do random draw on CPU before moving it
+    r = torch.rand(B, generator=generator) * max_rate
+    mask = torch.rand((B, L, dim1, dim2), generator=generator) < r[:, None, None, None]
+    mask[:, :burn_in] = False
+    mask = mask.to(tokens.device)
+
+    with torch.no_grad():
+        # first-pass
+        pass1 = model(inputs, actions)[0].argmax(-1)
+        x2 = torch.where(mask, shift_to_frames(pass1, inputs), inputs)
+
+        # second-pass
+        pass2 = model(x2, actions)[0].argmax(-1)
+        x3 = torch.where(mask, shift_to_frames(pass2, inputs), inputs)
+
+    logits, _ = model(x3, actions)
+    loss = nn.functional.cross_entropy(logits.permute(0, 4, 1, 2, 3), targets)
+
+    return loss, logits

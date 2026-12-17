@@ -298,7 +298,8 @@ def main():
         lambda s: warmup_cosine(s, cfg.warmup_steps, cfg.steps)
     )
 
-    generator = torch.Generator().manual_seed(cfg.seed)
+    data_generator = torch.Generator().manual_seed(cfg.seed)
+    noise_generator = torch.Generator().manual_seed(cfg.noise_seed)
 
     start_time = time.time()
     prev_loss_batch = []
@@ -319,11 +320,15 @@ def main():
             p = cfg.feedback_p * min(1.0, (step - 1) / cfg.feedback_ramp)
 
         if cfg.feedback_steps > 0:
-            token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.burn_in + cfg.feedback_steps, cfg.batch_size, generator)
-            loss = train_step(model, optimizer, token_batch, action_batch, cfg.burn_in, p, generator)
+            token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.burn_in + cfg.feedback_steps, cfg.batch_size, data_generator)
+            loss = train_step(model, optimizer, token_batch, action_batch, cfg.burn_in, p, noise_generator)
         else:
-            token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.window, cfg.batch_size, generator)
-            loss = train_step(model, optimizer, token_batch, action_batch)
+            train_window = cfg.train_window or cfg.window
+            token_batch, action_batch = sample_windows(train_tokens, train_actions, train_window, cfg.batch_size, data_generator)
+            if cfg.corrupt_max_rate > 0:
+                loss = train_step(model, optimizer, token_batch, action_batch, cfg.burn_in, generator=noise_generator, corrupt_max_rate=cfg.corrupt_max_rate)
+            else:
+                loss = train_step(model, optimizer, token_batch, action_batch)
 
         lr_scheduler.step()
 
