@@ -1,0 +1,28 @@
+# Step 5, stage 2b: teacher forcing on inputs corrupted with the model's own 2-step-deep predictions
+# (corrupted_loss, designed 2026-12-17 after argmax-feedback training collapsed).
+# Per window r ~ U(0, 1); each input cell after the 8-frame burn-in is swapped with prob r.
+# Control: token_gru_tf24_control.yaml (corrupt_max_rate 0, all else equal, same windows).
+# Checkpoint selection decided BEFORE the run: ball median error at k=25 on the val rollout windows.
+data: data/v2
+tokens: data/v2_tokens
+name: token_gru_corrupt
+init_from: runs/token_gru_fact_relu_v2_60k/model.pt
+input_mode: codebook
+hidden: 512
+num_layers: 1
+head: factorized
+head_dim: 64
+head_act: relu
+window: 32  # teacher-forced val windows only (same as the 60k run)
+train_window: 24  # training windows: 8 clean burn-in + 16 corruptible positions
+burn_in: 8
+corrupt_max_rate: 1.0
+noise_seed: 1
+batch_size: 64
+lr: 3e-4
+warmup_steps: 500
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
+rollout_eval: true
+select_by: rollout

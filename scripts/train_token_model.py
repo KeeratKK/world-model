@@ -68,6 +68,10 @@ class TokenTrainConfig:
     init_from: str = ""  # checkpoint file to start from (fine-tuning); architecture fields must match it
     burn_in: int = 8  # C: true frames at the start of every feedback window (and of rollout eval)
     feedback_steps: int = 0  # N: steps fed the model's own argmax; 0 = plain teacher forcing on `window`
+    train_window: int = 0  # transitions per TRAINING window when not feedback training; 0 = `window`
+    corrupt_max_rate: float = 0.0  # > 0: corrupted_loss, per-window rate r ~ U(0, corrupt_max_rate)
+    noise_seed: int = 1  # seed of the generator for ALL training noise (coin flips, corruption masks);
+    #                      the data generator (window sampling) uses `seed`, so noise never shifts the data
     feedback_p: float = 1.0  # final probability of feeding the prediction (0 = the teacher-forced control)
     feedback_ramp: int = 0  # steps over which p rises linearly from 0 to feedback_p
     warmup_steps: int = 0  # linear LR warmup before the cosine decay (Adam's moments start empty)
@@ -301,6 +305,8 @@ def main():
     best_val = float("inf")
     if cfg.select_by not in ("val_loss", "rollout") or (cfg.select_by == "rollout" and rollout is None):
         raise ValueError("select_by must be 'val_loss', or 'rollout' with rollout_eval=true")
+    if cfg.feedback_steps > 0 and cfg.corrupt_max_rate > 0:
+        raise ValueError("feedback_steps and corrupt_max_rate are separate experiments: set only one")
     if rollout is not None and cfg.init_from:  # the starting point, for the before/after comparison
         print("rollout at init: " + " | ".join(f"{k} {v:.3f}" for k, v in rollout(model).items()), flush=True)
 

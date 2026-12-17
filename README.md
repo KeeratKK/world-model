@@ -114,8 +114,9 @@ state-based models. (The two GRUs had different training budgets, so this isn't 
 - **Training on the model's own predictions (scheduled sampling):** meant to reduce drift in long
   rollouts. Instead the model learned that when its inputs are unreliable, the safest guess is
   "background", so objects vanished from 84–97% of rollouts. It seems the objective rewards
-  blanking out what it can't pin down (a matched teacher-forced control run is checking that it's
-  the objective and not the learning rate). Next I'm trying noise on the true context instead,
+  blanking out what it can't pin down. A matched control (same everything, teacher-forced)
+  recovered fully, which rules out the learning rate. It also showed that more teacher-forced
+  training doesn't improve rollouts, so the drift has to be fixed some other way. Next I'm trying noise on the true context instead,
   which keeps the target reachable.
 
 **Next**

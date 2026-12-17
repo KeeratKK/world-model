@@ -122,3 +122,48 @@ def feedback_loss(
     loss = nn.functional.cross_entropy(logits.permute(0, 4, 1, 2, 3), tokens[:, 1:])
 
     return loss, logits
+
+def corrupted_loss(
+    model: nn.Module,
+    tokens: torch.Tensor,
+    actions: torch.Tensor,
+    burn_in: int,
+    max_rate: float,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Teacher forcing on inputs corrupted with the model's own 2-step-deep predictions
+    (designed 2026-12-17, after feedback training collapsed: objects vanished from ~95% of rollouts).
+
+    tokens:  (B, L+1, 8, 8) int64 true tokens; actions: (B, L) int64; actions[:, t] taken in frame t
+    returns: (loss, logits) exactly like loss_fn: logits (B, L, 8, 8, K) from the FINAL pass, loss =
+             mean cross-entropy over all L positions against the TRUE tokens[:, 1:]
+
+    Random draws, exactly in this order, on the CPU, then moved to the tokens' device (the tests
+    reproduce them):
+        r    = torch.rand(B, generator=generator) * max_rate                 # one rate per window
+        mask = torch.rand((B, L, 8, 8), generator=generator) < r[:, None, None, None]
+        mask[:, :burn_in] = False                                            # the burn-in stays clean
+    mask[b, t, i, j] marks input cell (i, j) of input position t (frame t) for corruption.
+
+    Three passes over the whole window, each ONE model call with h=None:
+        pass 1 (no grad):  inputs = true frames 0..L-1                       -> P1 = argmax predictions
+        pass 2 (no grad):  inputs = true, with P1 swapped in at the marked cells -> P2
+        final  (grad):     inputs = true, with P2 swapped in at the SAME marked cells -> logits, loss
+    "Swapped in" at input position t means the PREDICTION OF FRAME t, i.e. P[:, t-1] (position t of
+    the logits predicts frame t+1). Position 0 has no prediction, but it is inside the burn-in.
+
+    Why it can't spiral like feedback training: P1 is predicted from the truth (one-step errors), P2
+    from inputs with one-step errors (about two-step errors), and nothing goes deeper. Only the
+    final pass has gradients, so the model is trained to map slightly-wrong inputs to the truth,
+    never to make its own inputs easier. Cells where a prediction is right don't change at all, so
+    the corruption lands where the model actually errs (changing cells, ghost objects).
+
+    max_rate = 0 marks nothing, so the result must equal loss_fn on the same window (the random
+    numbers are still drawn).
+
+    Hints:
+    - Write the "prediction of frame t at position t" shift once (a small helper or one torch.cat).
+    - torch.where(mask, shifted_predictions, true_inputs) builds each corrupted input.
+    """
+
+    raise NotImplementedError

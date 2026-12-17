@@ -1,0 +1,27 @@
+# Step 5, stage 2b CONTROL: identical to token_gru_corrupt.yaml but corrupt_max_rate 0 (plain teacher
+# forcing on the same 24-frame windows, in the same order: window sampling has its own generator).
+# Replaces token_gru_feedback_control as the twin run (that one shared one generator for data + noise).
+# Checkpoint selection decided BEFORE the run: ball median error at k=25 on the val rollout windows.
+data: data/v2
+tokens: data/v2_tokens
+name: token_gru_tf24_control
+init_from: runs/token_gru_fact_relu_v2_60k/model.pt
+input_mode: codebook
+hidden: 512
+num_layers: 1
+head: factorized
+head_dim: 64
+head_act: relu
+window: 32  # teacher-forced val windows only (same as the 60k run)
+train_window: 24  # training windows: 8 clean burn-in + 16 corruptible positions
+burn_in: 8
+corrupt_max_rate: 0.0
+noise_seed: 1
+batch_size: 64
+lr: 3e-4
+warmup_steps: 500
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
+rollout_eval: true
+select_by: rollout
