@@ -43,13 +43,17 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from worldmodel.data.episodes import load_manifest  # noqa: E402
-from worldmodel.data.tokens import load_codebook, load_split_tokens  # noqa: E402
+from worldmodel.data.tokens import load_split_tokens  # noqa: E402
 from worldmodel.data.transitions import load_split_states  # noqa: E402
 from worldmodel.env.physics import PhysicsConfig  # noqa: E402
 from worldmodel.eval.horizon import BASELINES, horizon_summary  # noqa: E402
-from worldmodel.eval.recon import object_positions  # noqa: E402
-from worldmodel.models.autoencoder import to_image  # noqa: E402
-from worldmodel.models.token_dynamics import TokenGRU, imagine  # noqa: E402
+from worldmodel.eval.token_rollout import (  # noqa: E402
+    floor_states,
+    load_token_run,
+    load_tokenizer,
+    make_burn_in_windows,
+    token_rollout_states,
+)
 from worldmodel.training.device import pick_device, seed_everything  # noqa: E402
 
 
@@ -61,81 +65,10 @@ def _load_script(name):
 
 
 _state_eval = _load_script("eval_state_models")
-_inspect = _load_script("inspect_recon")
 PALETTE, INK, MUTED, SURFACE = _state_eval.PALETTE, _state_eval.INK, _state_eval.MUTED, _state_eval.SURFACE
 style_axis = _state_eval.style_axis
 REPORT_STEPS = [1, 10, 25, 50]
 BODIES = ["agent", "ball"]
-
-
-def make_burn_in_windows(tokens, states, actions, burn_in, horizon, stride):
-    """D18 windows whose start t0 >= burn_in - 1, ordered by start time, then episode.
-
-    Returns dict of NumPy arrays:
-        context (M, C, 8, 8)    tokens of frames t0-C+1 .. t0
-        tok_actions (M, C-1+H)  actions t0-C+1 .. t0+H-1 (the burn-in transitions, then the rollout)
-        future (M, H, 8, 8)     true tokens of frames t0+1 .. t0+H (tokenizer_floor only)
-        s0 (M, 8), actions (M, H), true (M, H+1, 8)  as make_eval_windows
-    """
-    T = actions.shape[1]
-    C, H = burn_in, horizon
-    starts = [t for t in range(0, T - H + 1, stride) if t >= C - 1]
-    parts = {k: [] for k in ["context", "tok_actions", "future", "s0", "actions", "true"]}
-    for t0 in starts:
-        parts["context"].append(tokens[:, t0 - C + 1 : t0 + 1])
-        parts["tok_actions"].append(actions[:, t0 - C + 1 : t0 + H])
-        parts["future"].append(tokens[:, t0 + 1 : t0 + H + 1])
-        parts["s0"].append(states[:, t0])
-        parts["actions"].append(actions[:, t0 : t0 + H])
-        parts["true"].append(states[:, t0 : t0 + H + 1])
-    out = {k: np.concatenate(v) for k, v in parts.items()}
-    out["starts"] = starts
-    return out
-
-
-def load_token_run(run_dir: Path, checkpoint: str, device):
-    ckpt = torch.load(run_dir / checkpoint, map_location="cpu", weights_only=False)
-    cfg = ckpt["config"]
-    model = TokenGRU(load_codebook(cfg["tokenizer"]), hidden=cfg["hidden"], num_layers=cfg["num_layers"],
-                     input_mode=cfg["input_mode"], head=cfg["head"], head_dim=cfg["head_dim"],
-                     head_act=cfg["head_act"])
-    model.load_state_dict(ckpt["model"])
-    return cfg, ckpt.get("step"), model.to(device).eval()
-
-
-@torch.no_grad()
-def positions_from_tokens(tokenizer, tokens: torch.Tensor, chunk: int) -> np.ndarray:
-    """(N, 8, 8) tokens on the device -> (N, 2, 2) decoded positions (NaN = object missing)."""
-    out = [object_positions(to_image(tokenizer.decode_indices(tokens[i : i + chunk]))).cpu()
-           for i in range(0, len(tokens), chunk)]
-    return torch.cat(out).numpy()
-
-
-def positions_to_states(pos: np.ndarray) -> np.ndarray:
-    """(M, H+1, 2, 2) positions -> (M, H+1, 8) states with NaN velocities (horizon_summary reads
-    only the positions)."""
-    s = np.full(pos.shape[:2] + (8,), np.nan, dtype=np.float32)
-    s[..., 0:2], s[..., 4:6] = pos[..., 0, :], pos[..., 1, :]
-    return s
-
-
-def token_rollout_states(model, tokenizer, w, device, batch, chunk) -> np.ndarray:
-    """imagine on every window, then decode. k = 0 is the decoded last context frame."""
-    context = torch.from_numpy(w["context"]).long().to(device)
-    acts = torch.from_numpy(w["tok_actions"]).long().to(device)
-    preds = torch.cat([imagine(model, context[i : i + batch], acts[i : i + batch])
-                       for i in range(0, len(context), batch)])  # (M, H, 8, 8)
-    frames = torch.cat([context[:, -1:], preds], dim=1)  # (M, H+1, 8, 8)
-    M, H1 = frames.shape[:2]
-    pos = positions_from_tokens(tokenizer, frames.reshape(M * H1, 8, 8), chunk).reshape(M, H1, 2, 2)
-    return positions_to_states(pos)
-
-
-def floor_states(tokenizer, w, device, chunk) -> np.ndarray:
-    frames = torch.from_numpy(np.concatenate([w["context"][:, -1:], w["future"]], axis=1)).long().to(device)
-    M, H1 = frames.shape[:2]
-    pos = positions_from_tokens(tokenizer, frames.reshape(M * H1, 8, 8), chunk).reshape(M, H1, 2, 2)
-    return positions_to_states(pos)
 
 
 def plot_curves(curves, methods, colors, stat, path, ylabel, log):
@@ -211,12 +144,12 @@ def main():
     device = pick_device(args.device)
     cfg = PhysicsConfig(**load_manifest(args.data)["physics_config"])
     threshold = {"agent": args.threshold_agent, "ball": args.threshold_ball}
-    tokenizer = _inspect.load_model(args.tokenizer, device)
+    tokenizer = load_tokenizer(args.tokenizer / "model.pt", device)
 
     state_models = [_state_eval.load_run(r, device) for r in args.state_runs]
     token_models = []
     for r in args.runs:
-        tcfg, step, model = load_token_run(r, args.checkpoint, device)
+        tcfg, step, model = load_token_run(r / args.checkpoint, device)
         assert tcfg["tokenizer_sha256"] == args.tokenizer_sha256, f"{r} was trained on another tokenizer"
         token_models.append((tcfg["name"], model))
         print(f"{tcfg['name']}: {args.checkpoint} from step {step}")

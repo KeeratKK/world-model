@@ -1,0 +1,116 @@
+"""Rollout evaluation plumbing for token models: windows with a burn-in, decoding imagined tokens
+to object positions, and the frozen tokenizer / token-model loaders.
+
+Shared by scripts/eval_token_models.py (the full horizon curves) and scripts/train_token_model.py
+(a rollout check at every eval, for checkpoint selection in feedback training). The evaluation
+logic itself lives in `imagine` (models/token_dynamics.py), `object_positions` (eval/recon.py) and
+`horizon_summary` (eval/horizon.py).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from worldmodel.data.tokens import load_codebook
+from worldmodel.eval.recon import object_positions
+from worldmodel.models.autoencoder import to_image
+from worldmodel.models.token_dynamics import TokenGRU, imagine
+from worldmodel.models.vq import VQVAE
+
+
+def load_tokenizer(path: str | Path, device) -> VQVAE:
+    """The frozen VQ-VAE from its checkpoint file (e.g. runs/tokenizer_v1/model.pt), in eval mode."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    cfg = ckpt["config"]
+    assert cfg.get("model") == "vqvae", f"{path} is not a VQ-VAE checkpoint"
+    model = VQVAE(num_codes=cfg["num_codes"], latent_dim=cfg["latent_dim"], base_channels=cfg["base_channels"],
+                  dead_after=cfg["dead_after"])
+    model.load_state_dict(ckpt["model"])
+    return model.to(device).eval()
+
+
+def build_token_model(cfg: dict) -> TokenGRU:
+    """A TokenGRU with the architecture fields of a TokenTrainConfig (as a dict)."""
+    return TokenGRU(load_codebook(cfg["tokenizer"]), hidden=cfg["hidden"], num_layers=cfg["num_layers"],
+                    input_mode=cfg["input_mode"], head=cfg["head"], head_dim=cfg["head_dim"],
+                    head_act=cfg["head_act"])
+
+
+def load_token_run(path: str | Path, device):
+    """A token model checkpoint file -> (its saved config dict, the step it was saved at, model in eval mode)."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    model = build_token_model(ckpt["config"])
+    model.load_state_dict(ckpt["model"])
+    return ckpt["config"], ckpt.get("step"), model.to(device).eval()
+
+
+def make_burn_in_windows(tokens, states, actions, burn_in: int, horizon: int, stride: int) -> dict:
+    """D18 windows whose start t0 >= burn_in - 1, ordered by start time, then episode.
+
+    Returns a dict of NumPy arrays:
+        context (M, C, 8, 8)    tokens of frames t0-C+1 .. t0
+        tok_actions (M, C-1+H)  actions t0-C+1 .. t0+H-1 (the burn-in transitions, then the rollout)
+        future (M, H, 8, 8)     true tokens of frames t0+1 .. t0+H (tokenizer floor only)
+        s0 (M, 8), actions (M, H), true (M, H+1, 8)  as make_eval_windows
+    plus "starts", the list of t0.
+    """
+    T = actions.shape[1]
+    C, H = burn_in, horizon
+    starts = [t for t in range(0, T - H + 1, stride) if t >= C - 1]
+    parts = {k: [] for k in ["context", "tok_actions", "future", "s0", "actions", "true"]}
+    for t0 in starts:
+        parts["context"].append(tokens[:, t0 - C + 1 : t0 + 1])
+        parts["tok_actions"].append(actions[:, t0 - C + 1 : t0 + H])
+        parts["future"].append(tokens[:, t0 + 1 : t0 + H + 1])
+        parts["s0"].append(states[:, t0])
+        parts["actions"].append(actions[:, t0 : t0 + H])
+        parts["true"].append(states[:, t0 : t0 + H + 1])
+    out = {k: np.concatenate(v) for k, v in parts.items()}
+    out["starts"] = starts
+    return out
+
+
+@torch.no_grad()
+def positions_from_tokens(tokenizer, tokens: torch.Tensor, chunk: int = 4096) -> np.ndarray:
+    """(N, 8, 8) tokens on the device -> (N, 2, 2) decoded positions (NaN = object missing)."""
+    out = [object_positions(to_image(tokenizer.decode_indices(tokens[i : i + chunk]))).cpu()
+           for i in range(0, len(tokens), chunk)]
+    return torch.cat(out).numpy()
+
+
+def positions_to_states(pos: np.ndarray) -> np.ndarray:
+    """(M, H+1, 2, 2) positions -> (M, H+1, 8) states with NaN velocities (horizon_summary reads
+    only the positions)."""
+    s = np.full(pos.shape[:2] + (8,), np.nan, dtype=np.float32)
+    s[..., 0:2], s[..., 4:6] = pos[..., 0, :], pos[..., 1, :]
+    return s
+
+
+def _decode_sequences(tokenizer, frames: torch.Tensor, chunk: int) -> np.ndarray:
+    M, H1 = frames.shape[:2]
+    pos = positions_from_tokens(tokenizer, frames.reshape(M * H1, *frames.shape[2:]), chunk)
+    return positions_to_states(pos.reshape(M, H1, 2, 2))
+
+
+def token_rollout_states(model, tokenizer, w: dict, device, batch: int = 500, chunk: int = 4096) -> np.ndarray:
+    """imagine on every window, then decode: (M, H+1, 8). k = 0 is the decoded last context frame.
+
+    Puts the model in eval mode and restores its previous mode afterwards.
+    """
+    was_training = model.training
+    model.eval()
+    context = torch.from_numpy(w["context"]).long().to(device)
+    acts = torch.from_numpy(w["tok_actions"]).long().to(device)
+    preds = torch.cat([imagine(model, context[i : i + batch], acts[i : i + batch])
+                       for i in range(0, len(context), batch)])  # (M, H, 8, 8)
+    model.train(was_training)
+    return _decode_sequences(tokenizer, torch.cat([context[:, -1:], preds], dim=1), chunk)
+
+
+def floor_states(tokenizer, w: dict, device, chunk: int = 4096) -> np.ndarray:
+    """The TRUE future tokens, decoded: what a perfect token model would still score."""
+    frames = torch.from_numpy(np.concatenate([w["context"][:, -1:], w["future"]], axis=1)).long().to(device)
+    return _decode_sequences(tokenizer, frames, chunk)

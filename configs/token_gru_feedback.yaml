@@ -1,0 +1,27 @@
+# Step 5, stage 2: fine-tune the 60k teacher-forced model with argmax feedback (agreed 2026-12-16).
+# Windows: burn-in 8 true frames + 16 steps fed the model's own argmax; CE on all 24 positions.
+# p ramps 0 -> 1 over the first 2k steps. Control: token_gru_feedback_control.yaml (p = 0, all else equal).
+# Checkpoint selection decided BEFORE the run: ball median error at k=25 on the val rollout windows.
+data: data/v2
+tokens: data/v2_tokens
+name: token_gru_feedback
+init_from: runs/token_gru_fact_relu_v2_60k/model.pt
+input_mode: codebook
+hidden: 512
+num_layers: 1
+head: factorized
+head_dim: 64
+head_act: relu
+window: 32  # teacher-forced val windows only (same as the 60k run, so val metrics stay comparable)
+burn_in: 8
+feedback_steps: 16
+feedback_p: 1.0
+feedback_ramp: 2000
+batch_size: 64
+lr: 3e-4
+warmup_steps: 500
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
+rollout_eval: true
+select_by: rollout

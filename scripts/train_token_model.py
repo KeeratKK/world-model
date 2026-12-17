@@ -1,4 +1,5 @@
-"""Step 5: train the token dynamics model (TokenGRU) with teacher forcing (stage 1 of the plan).
+"""Step 5: train the token dynamics model (TokenGRU): teacher forcing (stage 1 of the plan), or
+fine-tuning with argmax feedback (stage 2: feedback_steps > 0, see `feedback_loss`).
 
 Usage:
     python scripts/train_token_model.py --config configs/token_gru.yaml
@@ -27,7 +28,11 @@ import torch
 from worldmodel.config import load_config, save_config
 from worldmodel.data.tokens import check_aligned, load_codebook, load_split_tokens, load_token_manifest
 from worldmodel.data.transitions import load_split_states, sample_windows
+from worldmodel.env.physics import PhysicsConfig
+from worldmodel.data.episodes import load_manifest
+from worldmodel.eval.horizon import horizon_summary
 from worldmodel.eval.token_metrics import AccuracyCounter, object_cell_masks
+from worldmodel.eval.token_rollout import load_tokenizer, make_burn_in_windows, token_rollout_states
 from worldmodel.models.token_dynamics import TokenGRU
 from worldmodel.training.csv_logger import CSVLogger
 from worldmodel.training.device import pick_device, seed_everything
@@ -59,6 +64,17 @@ class TokenTrainConfig:
     eval_chunk: int = 50  # val windows per forward pass (memory: logits are 128 KB per frame)
     warmup: int = 4  # first positions of a window, before h has seen enough frames to know velocity
     train_eval_episodes: int = 100  # train episodes scored like val (tr_* columns), to see the overfitting gap
+    # ---- stage 2: feedback training (agreed 2026-12-16) ----
+    init_from: str = ""  # checkpoint file to start from (fine-tuning); architecture fields must match it
+    burn_in: int = 8  # C: true frames at the start of every feedback window (and of rollout eval)
+    feedback_steps: int = 0  # N: steps fed the model's own argmax; 0 = plain teacher forcing on `window`
+    feedback_p: float = 1.0  # final probability of feeding the prediction (0 = the teacher-forced control)
+    feedback_ramp: int = 0  # steps over which p rises linearly from 0 to feedback_p
+    warmup_steps: int = 0  # linear LR warmup before the cosine decay (Adam's moments start empty)
+    rollout_eval: bool = False  # also score imagine() rollouts on the val burn-in windows at every eval
+    rollout_horizon: int = 50
+    rollout_stride: int = 10
+    select_by: str = "val_loss"  # model_best.pt by "val_loss", or "rollout" (lowest ball median error at k=25)
 
 
 def parse_config() -> TokenTrainConfig:
@@ -173,6 +189,53 @@ def validate(model, val: dict, chunk: int, warmup: int) -> dict:
     }
 
 
+ARCH_FIELDS = ["tokenizer_sha256", "input_mode", "hidden", "num_layers", "head", "head_dim", "head_act"]
+ROLLOUT_KEYS = {  # metrics.csv column -> (body, statistic, step k)
+    "roll_ball_med25": ("ball", "median", 25),
+    "roll_agent_med25": ("agent", "median", 25),
+    "roll_ball_med50": ("ball", "median", 50),
+    "roll_agent_med50": ("agent", "median", 50),
+    "roll_ball_div50": ("ball", "diverged", 50),
+    "roll_agent_div50": ("agent", "diverged", 50),
+    "roll_ball_miss50": ("ball", "missing", 50),
+}
+
+
+def init_model_from(model, cfg: TokenTrainConfig, path: str) -> None:
+    """Load a checkpoint's weights (and centering buffers) into `model`, after checking it has the
+    same architecture and tokenizer as cfg."""
+
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    mismatched = {k: (ckpt["config"][k], getattr(cfg, k)) for k in ARCH_FIELDS if ckpt["config"][k] != getattr(cfg, k)}
+    
+    if mismatched:
+        raise ValueError(f"{path} does not match this config (checkpoint, config): {mismatched}")
+    
+    model.load_state_dict(ckpt["model"])
+    print(f"initialised from {path} (step {ckpt.get('step')})")
+
+
+class RolloutCheck:
+    """imagine() on the val burn-in windows, decoded and scored with horizon_summary: the rollout
+    numbers that teacher-forced val loss cannot show. ~8 s for 1500 windows on mps."""
+
+    THRESHOLD = {"agent": 10.0, "ball": 8.0}  # 2 x radius, persist 3: as eval_token_models.py
+
+    def __init__(self, cfg: TokenTrainConfig, device):
+        self.device = device
+        self.tokenizer = load_tokenizer(cfg.tokenizer, device)
+        self.phys = PhysicsConfig(**load_manifest(cfg.data)["physics_config"])
+        states, actions = load_split_states(cfg.data, "val")
+        tokens = load_split_tokens(cfg.tokens, "val", expected_sha256=cfg.tokenizer_sha256)
+        self.w = make_burn_in_windows(tokens, states, actions, cfg.burn_in, cfg.rollout_horizon, cfg.rollout_stride)
+        self.n_windows = len(self.w["s0"])
+
+    def __call__(self, model) -> dict:
+        pred = token_rollout_states(model, self.tokenizer, self.w, self.device)
+        s = horizon_summary(pred, self.w["true"], self.phys, self.THRESHOLD)
+        return {col: s[body]["all"][stat][k] for col, (body, stat, k) in ROLLOUT_KEYS.items()}
+
+
 def main():
     cfg = parse_config()
     run_dir = Path(cfg.out_dir) / cfg.name
@@ -199,18 +262,36 @@ def main():
     model = TokenGRU(load_codebook(cfg.tokenizer), hidden=cfg.hidden, num_layers=cfg.num_layers,
                      input_mode=cfg.input_mode, head=cfg.head, head_dim=cfg.head_dim,
                      head_act=cfg.head_act).to(device)
-    model.fit_input_stats(train_tokens, seed=cfg.seed)  # centering stats from TRAIN only, saved with the model
+    if cfg.init_from:
+        init_model_from(model, cfg, cfg.init_from)  # weights AND the centering stats from the checkpoint
+    else:
+        model.fit_input_stats(train_tokens, seed=cfg.seed)  # centering stats from TRAIN only, saved with the model
+
     print(f"input centering: global scale {model.input_scale.item():.3f}")
+
+    rollout = RolloutCheck(cfg, device) if cfg.rollout_eval else None
+
+    if rollout is not None:
+        print(f"rollout check: {rollout.n_windows} val windows, burn-in {cfg.burn_in}, horizon {cfg.rollout_horizon}")
+
     print(f"parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M")
+
+    def warmup_cosine(step: int, warmup: int, total: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+
+        # fraction of cosine phase we've passed through
+        progress = (step - warmup) / max(1, total - warmup)
+        return 0.5 * (1 + np.cos(np.pi * min(1.0, progress)))
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=cfg.lr,
         weight_decay=cfg.weight_decay
     )
-    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
-        T_max=cfg.steps
+        lambda s: warmup_cosine(s, cfg.warmup_steps, cfg.steps)
     )
 
     generator = torch.Generator().manual_seed(cfg.seed)
@@ -218,10 +299,26 @@ def main():
     start_time = time.time()
     prev_loss_batch = []
     best_val = float("inf")
-    for step in range(1, cfg.steps + 1):
-        token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.window, cfg.batch_size, generator)
+    if cfg.select_by not in ("val_loss", "rollout") or (cfg.select_by == "rollout" and rollout is None):
+        raise ValueError("select_by must be 'val_loss', or 'rollout' with rollout_eval=true")
+    if rollout is not None and cfg.init_from:  # the starting point, for the before/after comparison
+        print("rollout at init: " + " | ".join(f"{k} {v:.3f}" for k, v in rollout(model).items()), flush=True)
 
-        loss = train_step(model, optimizer, token_batch, action_batch)
+    p = 0
+    for step in range(1, cfg.steps + 1):
+
+        if cfg.feedback_ramp == 0:
+            p = cfg.feedback_p
+        else:
+            p = cfg.feedback_p * min(1.0, (step - 1) / cfg.feedback_ramp)
+
+        if cfg.feedback_steps > 0:
+            token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.burn_in + cfg.feedback_steps, cfg.batch_size, generator)
+            loss = train_step(model, optimizer, token_batch, action_batch, cfg.burn_in, p, generator)
+        else:
+            token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.window, cfg.batch_size, generator)
+            loss = train_step(model, optimizer, token_batch, action_batch)
+
         lr_scheduler.step()
 
         prev_loss_batch.append(loss)
@@ -230,13 +327,16 @@ def main():
             val_metrics = validate(model, val, cfg.eval_chunk, cfg.warmup)
             tr = validate(model, train_eval, cfg.eval_chunk, cfg.warmup)
             train_metrics = {"tr_" + k.replace("val_", ""): v for k, v in tr.items()}  # tr_loss, tr_acc_*
+            rollout_metrics = rollout(model) if rollout is not None else {}
 
             summary = {
                 "step": step,
                 "train_loss": float(np.mean(prev_loss_batch)),
                 **val_metrics,
                 **train_metrics,
+                **rollout_metrics,
                 "lr": lr_scheduler.get_last_lr()[0],
+                "p": p,
                 "time_s": time.time() - start_time
             }
 
@@ -250,17 +350,25 @@ def main():
                 f"obj {summary['acc_object']:.3f} | "
                 f"chg {summary['acc_changed']:.3f} (late {summary['acc_changed_late']:.3f}) | "
                 f"tr chg {summary['tr_acc_changed']:.3f} | "
-                f"lr {summary['lr']:.1e} | "
+                f"lr {summary['lr']:.1e} | ",
+                f"{summary['p']:.3f} | ",
                 f"{summary['time_s']:5.0f}s",
                 flush=True,
             )
+            if rollout_metrics:
+                r = rollout_metrics
+                print(f"             rollout | ball med k25 {r['roll_ball_med25']:.2f} k50 {r['roll_ball_med50']:.2f} | "
+                      f"agent med k25 {r['roll_agent_med25']:.2f} k50 {r['roll_agent_med50']:.2f} | "
+                      f"div50 ball {r['roll_ball_div50']:.3f} agent {r['roll_agent_div50']:.3f} | "
+                      f"ball missing k50 {r['roll_ball_miss50']:.3f}", flush=True)
 
             prev_loss_batch = []
 
-            # Best checkpoint by val loss (the objective). Saved as we go, so a run that overfits
+            # Best checkpoint by val loss, or by rollout error (select_by). Saved as we go, so a run that overfits
             # still leaves its best model behind, whenever it stops.
-            if summary["val_loss"] < best_val:
-                best_val = summary["val_loss"]
+            score = summary["val_loss"] if cfg.select_by == "val_loss" else summary["roll_ball_med25"]
+            if score < best_val:
+                best_val = score
                 save_checkpoint(run_dir / "model_best.pt", model, cfg, tokenizer_sha256, step=step)
 
     save_checkpoint(run_dir / "model.pt", model, cfg, tokenizer_sha256, step=cfg.steps)
