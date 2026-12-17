@@ -45,6 +45,52 @@ def palette_classes(img: torch.Tensor) -> torch.Tensor:
     return distances.argmin(dim=1)
 
 
+def object_positions(img: torch.Tensor) -> torch.Tensor:
+    """Each object's position read off a frame: the centroid of its palette mask, in STATE coordinates.
+
+    img:     (N, 3, H, W) images in [0, 1] (decoder output through `to_image`, or real frames / 255)
+    returns: (N, 2, 2) float32, [:, i] = (x, y) of object i in OBJECTS order (agent, ball);
+             NaN for both coordinates when the object has no pixels in that frame.
+
+    This is how step 5-8 rollouts get positions (D28: decode + palette centroid, ~0.12 px noise,
+    vs ~0.6 px for the linear probe). The errors are then measured against the TRUE STATES, so the
+    token models land on the same px scale as the step 3 state models.
+
+    State coordinates are not pixel indices: the renderer colours pixel (row r, col c) by testing its
+    CENTRE, (x, y) = (c + 0.5, r + 0.5) (see `render`; the arena is 64 units for 64 px). So a mask's
+    centroid in state units is its mean column + 0.5 and its mean row + 0.5. (object_metrics could
+    skip this: it compares two centroids, so the offset cancels.)
+
+    Hint: object_metrics already computes centroids. Here you need a NaN instead of a clamp for
+    empty masks, and the result as one stacked tensor.
+    """
+
+    _, _, H, W = img.shape
+    palettes_assigned = palette_classes(img)
+
+    xs = torch.arange(W, device=img.device, dtype=torch.float32).view(1, 1, W)
+    ys = torch.arange(H, device=img.device, dtype=torch.float32).view(1, H, 1)
+
+    positions = []
+
+    for obj_class in OBJECTS.values():
+        mask = palettes_assigned == obj_class
+
+        pixel_count = mask.sum(dim=(1,2))
+        valid = pixel_count > 0
+
+        centroid_x = (mask * xs).sum(dim=(1, 2)) / pixel_count.clamp(min=1)
+        centroid_y = (mask * ys).sum(dim=(1, 2)) / pixel_count.clamp(min=1)
+
+        centroid = torch.stack([centroid_x + 0.5, centroid_y + 0.5], dim=-1)
+
+        centroid[~valid] = float("NaN")
+
+        positions.append(centroid)
+  
+    return torch.stack(positions, dim=1)
+
+
 def object_metrics(recon: torch.Tensor, true: torch.Tensor) -> dict[str, float]:
     """Per-object reconstruction quality, averaged over the batch.
 

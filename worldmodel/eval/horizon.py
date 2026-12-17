@@ -143,3 +143,110 @@ def horizon_curves(pred: np.ndarray, true: np.ndarray, cfg: PhysicsConfig) -> di
         stats[body_name]["no_contact"] = errors[body_name][~contacts_masks].mean(axis=0).tolist() if (~contacts_masks).any() else None
 
     return stats
+
+
+MAX_ERR_PX = 64 * 2**0.5  # the arena diagonal: no prediction inside the arena can be further off
+
+
+def horizon_summary(
+    pred: np.ndarray,
+    true: np.ndarray,
+    cfg: PhysicsConfig,
+    threshold: dict[str, float],
+    persist: int = 3,
+    max_err: float = MAX_ERR_PX,
+) -> dict:
+    """Robust horizon curves: mean, median, missing rate and divergence rate at every step k.
+
+    The successor of `horizon_curves` (whose plain means one diverging window can dominate, D20),
+    for every model from step 5 on, state models included, so all curves share one definition.
+
+    pred: (M, H+1, 8) predicted states. Only the position columns (BODIES) are read. Token models
+          fill them from `object_positions`, so a position is NaN where the object vanished from
+          the decoded frame.
+    true: (M, H+1, 8) true states (also decide contact / no_contact, as in horizon_curves).
+    threshold: px per body, e.g. {"agent": 10.0, "ball": 8.0}.
+    persist:   X, the consecutive steps above threshold that count as diverging.
+
+    Per body and window, the error at step k is (agreed 2026-12-16):
+        max_err                                   if either predicted coordinate is NaN (missing)
+        min(euclidean distance to true, max_err)  otherwise
+    so off-screen, absurd (1e9 px) and missing predictions all count as "as wrong as possible".
+
+    A window has DIVERGED BY STEP k if its error was > threshold at X consecutive steps that all
+    lie at or before k (causal: step k never looks at later steps). Once diverged, it stays
+    diverged, so the divergence curve never decreases.
+
+    Returns:
+        {
+            "n_windows": M,
+            "n_contact": number of windows with a contact,
+            "agent": {"all": S, "contact": S, "no_contact": S},
+            "ball":  {...},
+        }
+    where each S is {"mean": [...], "median": [...], "missing": [...], "diverged": [...]}, each a
+    plain list of H+1 floats (entry k = over that subset's windows at step k: mean and median of
+    the capped errors, fraction missing, fraction diverged by k), or None for an empty subset.
+
+    Hints:
+    - Compute the (M, H+1) error and missing arrays once per body, then summarise per subset.
+    - The divergence needs no Python loop over windows: one loop over k with a running count of
+      consecutive steps above threshold (reset to 0 where the error drops back) is enough.
+    """
+
+    M, H_plus_one, _ = pred.shape
+
+    contact_masks = contact_mask_from_states(true, cfg).any(axis=1)
+
+    errors = position_errors(pred, true)
+    missing = {}
+
+    stats = {
+        "n_windows": int(M),
+        "n_contact": int(contact_masks.sum())
+    }
+
+    for body_name, pos_slice in BODIES.items():
+        pred_pos = pred[..., pos_slice]
+        true_pos = true[..., pos_slice]
+
+        pred_coord_missing = np.isnan(pred_pos).any(axis=-1)
+
+        errors[body_name][pred_coord_missing] = max_err
+        errors[body_name] = np.minimum(errors[body_name], max_err)
+        missing[body_name] = pred_coord_missing
+
+        above_threshold = errors[body_name] > threshold[body_name]
+
+        consecutive_run = np.zeros(M, dtype=int)
+        diverged = np.zeros((M, H_plus_one), dtype=bool)
+
+        for k in range(H_plus_one):
+            consecutive_run = np.where(above_threshold[:, k], consecutive_run + 1, 0)
+
+            if k >= persist - 1:
+                diverged[:, k] = consecutive_run >= persist
+
+            if k > 0:
+                diverged[:, k] |= diverged[:, k - 1]
+
+        stats[body_name] = {}
+        subsets = {
+            "all": np.ones(M, dtype=bool),
+            "contact": contact_masks,
+            "no_contact": ~contact_masks
+        }
+
+        for key, mask in subsets.items():
+            if not mask.any():
+                stats[body_name][key] = None
+                continue
+
+            stats[body_name][key] = {
+                "mean": errors[body_name][mask].mean(axis=0).tolist(),
+                "median": np.median(errors[body_name][mask], axis=0).tolist(),
+                "missing": pred_coord_missing[mask].mean(axis=0).tolist(),
+                "diverged": diverged[mask].mean(axis=0).tolist(),
+            }
+
+    return stats

@@ -202,3 +202,45 @@ class TokenGRU(nn.Module):
 
     def forward(self, tokens: torch.Tensor, a: torch.Tensor, h=None) -> tuple[torch.Tensor, torch.Tensor]:
         return self.forward_embedded(self.embed(tokens), a, h)
+
+
+@torch.no_grad()
+def imagine(model: nn.Module, context: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+    """Burn in on C true frames, then predict H frames, feeding each argmax prediction back in.
+
+    context: (B, C, 8, 8) int64  TRUE tokens of C consecutive frames; the last one, context[:, -1],
+                                 is "now" (the s0 of the D18 windows)
+    actions: (B, C-1+H) int64    actions[:, j] is taken in sequence frame j (j = 0 is context[:, 0]).
+                                 The first C-1 are the transitions inside the context; actions[:, C-1]
+                                 is taken in context[:, -1] and produces the first prediction.
+    returns: (B, H, 8, 8) int64  predicted tokens of frames 1..H after context[:, -1]
+
+    This is the token version of `state_dynamics.rollout`, and D16's interface makes it the same
+    loop: `logits, h = model(tokens, a, h)`.
+
+    Burn-in (C = 8, agreed 2026-12-16): one frame carries no velocity, and coarse tokens hide
+    sub-cell motion, so the model needs several frames before its predictions are any good
+    (val changed-cell accuracy: 0.15 after 1 frame, 0.46 after 2, ~0.60 from 6 on). During the
+    burn-in the model only reads; nothing it predicts there is used.
+
+    Feedback (stage 2 of the agreed plan): after the burn-in, each step's input is the argmax of the
+    previous step's logits, never a true frame. Keep the recurrent state h from one call to the
+    next instead of re-reading the whole history: same result for a GRU, and O(H) not O(H^2).
+    """
+
+    B, C, _, _ = context.shape
+    _, size = actions.shape
+
+    H = size - C + 1
+    logits, h = model(context, actions[:, :C])
+
+    predictions = []
+    tokens = logits[:, -1].argmax(dim=-1)[:, None]
+    predictions.append(tokens)
+
+    for t in range(H - 1):
+        logits, h = model(tokens, actions[:, C+t:C+t+1], h)
+        tokens = logits[:, -1].argmax(dim=-1)[:, None]
+        predictions.append(tokens)
+
+    return torch.cat(predictions, dim=1)
