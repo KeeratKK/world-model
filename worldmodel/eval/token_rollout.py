@@ -3,8 +3,8 @@ to object positions, and the frozen tokenizer / token-model loaders.
 
 Shared by scripts/eval_token_models.py (the full horizon curves) and scripts/train_token_model.py
 (a rollout check at every eval, for checkpoint selection in feedback training). The evaluation
-logic itself lives in `imagine` (models/token_dynamics.py), `object_positions` (eval/recon.py) and
-`horizon_summary` (eval/horizon.py).
+logic itself lives in `imagine` (models/token_dynamics.py, the GRU), `imagine_transformer`
+(models/token_generation.py), `object_positions` (eval/recon.py) and `horizon_summary` (eval/horizon.py).
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ from worldmodel.data.tokens import load_codebook
 from worldmodel.eval.recon import object_positions
 from worldmodel.models.autoencoder import to_image
 from worldmodel.models.token_dynamics import TokenGRU, imagine
+from worldmodel.models.token_generation import imagine_transformer
+from worldmodel.models.token_transformer import TokenTransformer
 from worldmodel.models.vq import VQVAE
 
 
@@ -32,11 +34,29 @@ def load_tokenizer(path: str | Path, device) -> VQVAE:
     return model.to(device).eval()
 
 
-def build_token_model(cfg: dict) -> TokenGRU:
-    """A TokenGRU with the architecture fields of a TokenTrainConfig (as a dict)."""
+def build_token_model(cfg: dict) -> TokenGRU | TokenTransformer:
+    """The model a TokenTrainConfig (as a dict) describes. Configs from before step 6 have no "model"
+    field: they are GRUs."""
+    kind = cfg.get("model", "gru")
+    if kind == "transformer":
+        return TokenTransformer(load_codebook(cfg["tokenizer"]), d_model=cfg["d_model"], n_layers=cfg["n_layers"],
+                                n_heads=cfg["n_heads"], dropout=cfg["dropout"], max_frames=cfg["max_frames"],
+                                input_mode=cfg["input_mode"])
+    if kind != "gru":
+        raise ValueError(f"unknown model kind {kind!r}")
     return TokenGRU(load_codebook(cfg["tokenizer"]), hidden=cfg["hidden"], num_layers=cfg["num_layers"],
                     input_mode=cfg["input_mode"], head=cfg["head"], head_dim=cfg["head_dim"],
                     head_act=cfg["head_act"])
+
+
+def imagine_any(model, context: torch.Tensor, actions: torch.Tensor, temperature: float = 0.0,
+                generator: torch.Generator | None = None) -> torch.Tensor:
+    """`imagine` for either model, same contract. The GRU only decodes greedily (temperature 0)."""
+    if isinstance(model, TokenTransformer):
+        return imagine_transformer(model, context, actions, temperature, generator)
+    if temperature != 0:
+        raise ValueError("the GRU's imagine is greedy only")
+    return imagine(model, context, actions)
 
 
 def load_token_run(path: str | Path, device):
@@ -95,16 +115,18 @@ def _decode_sequences(tokenizer, frames: torch.Tensor, chunk: int) -> np.ndarray
     return positions_to_states(pos.reshape(M, H1, 2, 2))
 
 
-def token_rollout_states(model, tokenizer, w: dict, device, batch: int = 500, chunk: int = 4096) -> np.ndarray:
+def token_rollout_states(model, tokenizer, w: dict, device, batch: int = 500, chunk: int = 4096,
+                         temperature: float = 0.0, generator: torch.Generator | None = None) -> np.ndarray:
     """imagine on every window, then decode: (M, H+1, 8). k = 0 is the decoded last context frame.
 
-    Puts the model in eval mode and restores its previous mode afterwards.
+    Puts the model in eval mode and restores its previous mode afterwards. temperature > 0 samples
+    (transformer only); `generator` must be on `device`.
     """
     was_training = model.training
     model.eval()
     context = torch.from_numpy(w["context"]).long().to(device)
     acts = torch.from_numpy(w["tok_actions"]).long().to(device)
-    preds = torch.cat([imagine(model, context[i : i + batch], acts[i : i + batch])
+    preds = torch.cat([imagine_any(model, context[i : i + batch], acts[i : i + batch], temperature, generator)
                        for i in range(0, len(context), batch)])  # (M, H, 8, 8)
     model.train(was_training)
     return _decode_sequences(tokenizer, torch.cat([context[:, -1:], preds], dim=1), chunk)

@@ -45,10 +45,10 @@ from worldmodel.eval.token_rollout import (  # noqa: E402
     load_token_run,
     load_tokenizer,
     make_burn_in_windows,
+    imagine_any,
     token_rollout_states,
 )
 from worldmodel.models.autoencoder import to_image  # noqa: E402
-from worldmodel.models.token_dynamics import imagine  # noqa: E402
 from worldmodel.training.device import pick_device, seed_everything  # noqa: E402
 
 ACTION_NAMES = ["none", "up", "down", "left", "right"]
@@ -203,7 +203,7 @@ def main():
 
         imag_frames, errs = [], []
         for model in models:
-            seq = torch.cat([ctx, imagine(model, ctx, acts)], dim=1)[0]  # (C + H, 8, 8)
+            seq = torch.cat([ctx, imagine_any(model, ctx, acts)], dim=1)[0]  # (C + H, 8, 8)
             frames, pos = decode_frames(tokenizer, seq)
             imag_frames.append(frames)
             errs.append(np.stack([capped_error(pos[:, 0], true_states[:, 0:2]),

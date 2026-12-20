@@ -48,6 +48,34 @@ GRID = 8
 CELLS = GRID * GRID  # 64
 TOKENS_PER_FRAME = CELLS + 1  # 64 cells + 1 action
 
+class LayerCache:
+    """The keys and values one attention layer has computed so far in this frame.
+
+    k, v: (B, n_heads, S_so_far, d_head), or None while empty.
+
+    append(k_new, v_new) adds the new positions along the sequence axis, stores the result, and
+    returns the full (k, v), which is what the attention then uses.
+
+    Hint for the attention: there are two cases. Prefill (empty cache, many tokens) needs the causal
+    mask as usual. A step (one token, everything cached is in its past) needs NO mask. Passing
+    is_causal=True in a step is a silent bug: PyTorch lines the mask up with the START of the keys,
+    so the new token would see only position 0.
+    """
+
+    def __init__(self):
+        self.k: torch.Tensor | None = None
+        self.v: torch.Tensor | None = None
+
+    def append(self, k_new: torch.Tensor, v_new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+
+        if self.k is None:
+            self.k = k_new
+            self.v = v_new
+        else:
+            self.k = torch.cat([self.k, k_new], dim=2)
+            self.v = torch.cat([self.v, v_new], dim=2)
+
+        return self.k, self.v
 
 class CausalSelfAttention(nn.Module):
     """Multi-head causal self-attention: (B, S, d) -> (B, S, d). Output i sees inputs 0..i only.
@@ -72,7 +100,7 @@ class CausalSelfAttention(nn.Module):
         self.qkv = nn.Linear(d_model, 3 * d_model)
         self.out_proj = nn.Linear(d_model, d_model)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache: LayerCache | None = None) -> torch.Tensor:
 
         B, S, _ = x.shape
 
@@ -83,7 +111,13 @@ class CausalSelfAttention(nn.Module):
         k = k.reshape(B, S, self.n_heads, self.d_head).permute(0, 2, 1, 3)
         v = v.reshape(B, S, self.n_heads, self.d_head).permute(0, 2, 1, 3)
 
-        attention = nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=self.dropout if self.training else 0.0)
+        if cache is None:
+            is_causal = True
+        else:
+            is_causal = cache.k is None
+            k, v = cache.append(k, v)
+
+        attention = nn.functional.scaled_dot_product_attention(q, k, v, is_causal=is_causal, dropout_p=self.dropout if self.training else 0.0)
 
         # Brings shape to (B, S, n_head, d_head)
         attention = attention.permute(0, 2, 1, 3)
@@ -123,9 +157,9 @@ class Block(nn.Module):
             nn.Dropout(dropout)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache: LayerCache | None = None) -> torch.Tensor:
 
-        x = x + self.attention(self.ln1(x))
+        x = x + self.attention(self.ln1(x), cache=cache)
         x = x + self.mlp(self.ln2(x))
         
         return x
@@ -206,16 +240,13 @@ class TokenTransformer(nn.Module):
 
         self.apply(self._init_weights)
 
-    def forward(self, tokens: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+    def _embed_sequence(self, frames: torch.Tensor, actions: torch.Tensor, append_last_frame: bool) -> torch.Tensor:
 
-        B, F, H, W = tokens.shape
-        L = F - 1 # num of actions/transitions
+        B, F, H, W = frames.shape
+        L = actions.shape[1] # num of actions/transitions
 
-        if F > self.max_frames:
-            raise ValueError(f"Received {F} frames, but max_frames is {self.max_frames}")
-
-        flat_tokens = tokens.reshape(B, F, H*W)
-
+        flat_tokens = frames.reshape(B, F, H*W)
+        
         if self.input_mode == "codebook":
             frame_emb = self.input_table[flat_tokens]
             frame_emb = self.input_proj(frame_emb)
@@ -230,10 +261,12 @@ class TokenTransformer(nn.Module):
         # We will add the last frame_emb after interleaving since there is one more frame than actions
         frames_with_actions = torch.cat([frame_emb[:, :L], action_emb], dim=2) 
         frames_with_actions = frames_with_actions.reshape(B, TOKENS_PER_FRAME * L, self.d_model)
-        frames_with_actions = torch.cat([frames_with_actions, frame_emb[:, L]], dim=1)
+
+        if append_last_frame:  
+          frames_with_actions = torch.cat([frames_with_actions, frame_emb[:, L]], dim=1)
 
         # Add cell and time embeddings by position
-        positions = torch.arange(TOKENS_PER_FRAME * L + CELLS, device=tokens.device)
+        positions = torch.arange(TOKENS_PER_FRAME * L + (CELLS if append_last_frame else 0), device=frames.device)
         cell_pos = positions % TOKENS_PER_FRAME
         time_pos = positions // TOKENS_PER_FRAME
 
@@ -242,6 +275,18 @@ class TokenTransformer(nn.Module):
 
         # Regularizes the input representations so it doesnt become overly dependent on particular embedding dims
         z = self.dropout_layer(z)
+
+        return z
+
+    def forward(self, tokens: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+
+        B, F, H, W = tokens.shape
+        L = F - 1 # num of actions/transitions
+
+        if F > self.max_frames:
+            raise ValueError(f"Received {F} frames, but max_frames is {self.max_frames}")
+
+        z = self._embed_sequence(tokens, actions, append_last_frame=True)
 
         # Pass the regularized embeddings through transformer
         for layer in self.blocks:
