@@ -1,5 +1,6 @@
-"""Step 5: train the token dynamics model (TokenGRU): teacher forcing (stage 1 of the plan), or
-fine-tuning with argmax feedback (stage 2: feedback_steps > 0, see `feedback_loss`).
+"""Steps 5-6: train a token dynamics model, `model: gru` (TokenGRU) or `model: transformer`
+(TokenTransformer). GRU: teacher forcing, argmax feedback (feedback_steps > 0) or self-corruption
+(corrupt_max_rate > 0). Transformer: teacher forcing only, for now.
 
 Usage:
     python scripts/train_token_model.py --config configs/token_gru.yaml
@@ -34,6 +35,7 @@ from worldmodel.eval.horizon import horizon_summary
 from worldmodel.eval.token_metrics import AccuracyCounter, object_cell_masks
 from worldmodel.eval.token_rollout import load_tokenizer, make_burn_in_windows, token_rollout_states
 from worldmodel.models.token_dynamics import TokenGRU
+from worldmodel.models.token_transformer import TokenTransformer
 from worldmodel.training.csv_logger import CSVLogger
 from worldmodel.training.device import pick_device, seed_everything
 from worldmodel.training.token_losses import loss_fn, train_step
@@ -49,7 +51,15 @@ class TokenTrainConfig:
     out_dir: str = "runs"
     seed: int = 0
     device: str = "auto"  # auto = cuda -> mps -> cpu
+    model: str = "gru"  # "gru" (TokenGRU, step 5) or "transformer" (TokenTransformer, step 6)
     input_mode: str = "codebook"  # "codebook" (frozen z_q) or "learned" (the ablation)
+    # ---- transformer only ----
+    d_model: int = 256
+    n_layers: int = 7
+    n_heads: int = 4
+    dropout: float = 0.1
+    max_frames: int = 9  # frames per window the transformer accepts (8 context + the predicted one)
+    # ---- GRU only ----
     hidden: int = 512
     num_layers: int = 1
     head: str = "full"  # "full" (separate weights per cell and code) or "factorized" (per-cell features + shared map)
@@ -193,7 +203,34 @@ def validate(model, val: dict, chunk: int, warmup: int) -> dict:
     }
 
 
-ARCH_FIELDS = ["tokenizer_sha256", "input_mode", "hidden", "num_layers", "head", "head_dim", "head_act"]
+ARCH_FIELDS = {
+    "gru": ["tokenizer_sha256", "input_mode", "hidden", "num_layers", "head", "head_dim", "head_act"],
+    "transformer": ["tokenizer_sha256", "input_mode", "d_model", "n_layers", "n_heads", "max_frames"],
+}
+
+
+def build_model(cfg: TokenTrainConfig):
+    codebook = load_codebook(cfg.tokenizer)
+    if cfg.model == "gru":
+        return TokenGRU(codebook, hidden=cfg.hidden, num_layers=cfg.num_layers, input_mode=cfg.input_mode,
+                        head=cfg.head, head_dim=cfg.head_dim, head_act=cfg.head_act)
+    if cfg.model == "transformer":
+        return TokenTransformer(codebook, d_model=cfg.d_model, n_layers=cfg.n_layers, n_heads=cfg.n_heads,
+                                dropout=cfg.dropout, max_frames=cfg.max_frames, input_mode=cfg.input_mode)
+    raise ValueError(f"model must be 'gru' or 'transformer', got {cfg.model!r}")
+
+
+def check_transformer_config(cfg: TokenTrainConfig) -> None:
+    """Parts of the step 5 loop the transformer can't use yet (generation and corruption come later)."""
+    if cfg.model != "transformer":
+        return
+    if cfg.rollout_eval or cfg.select_by != "val_loss":
+        raise ValueError("transformer: no rollout check until generation exists (rollout_eval=false, select_by=val_loss)")
+    if cfg.feedback_steps > 0 or cfg.corrupt_max_rate > 0:
+        raise ValueError("transformer: feedback / corruption training not wired up yet")
+    for name, w in (("window", cfg.window), ("train_window", cfg.train_window or cfg.window)):
+        if w + 1 > cfg.max_frames:
+            raise ValueError(f"transformer: {name}={w} needs {w + 1} frames > max_frames={cfg.max_frames}")
 ROLLOUT_KEYS = {  # metrics.csv column -> (body, statistic, step k)
     "roll_ball_med25": ("ball", "median", 25),
     "roll_agent_med25": ("agent", "median", 25),
@@ -210,7 +247,10 @@ def init_model_from(model, cfg: TokenTrainConfig, path: str) -> None:
     same architecture and tokenizer as cfg."""
 
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    mismatched = {k: (ckpt["config"][k], getattr(cfg, k)) for k in ARCH_FIELDS if ckpt["config"][k] != getattr(cfg, k)}
+    if ckpt["config"].get("model", "gru") != cfg.model:
+        raise ValueError(f"{path} is a {ckpt['config'].get('model', 'gru')} checkpoint, config says {cfg.model}")
+    fields = ARCH_FIELDS[cfg.model]
+    mismatched = {k: (ckpt["config"][k], getattr(cfg, k)) for k in fields if ckpt["config"][k] != getattr(cfg, k)}
     
     if mismatched:
         raise ValueError(f"{path} does not match this config (checkpoint, config): {mismatched}")
@@ -242,6 +282,7 @@ class RolloutCheck:
 
 def main():
     cfg = parse_config()
+    check_transformer_config(cfg)
     run_dir = Path(cfg.out_dir) / cfg.name
     run_dir.mkdir(parents=True, exist_ok=True)
     save_config(cfg, run_dir / "config.yaml")
@@ -263,15 +304,14 @@ def main():
     print(f"device {device} | train {tuple(train_tokens.shape)} | val windows {tuple(val['tokens'].shape)}")
     print("copy baseline: " + " | ".join(f"{k} {v:.3f}" for k, v in baseline.items()))
 
-    model = TokenGRU(load_codebook(cfg.tokenizer), hidden=cfg.hidden, num_layers=cfg.num_layers,
-                     input_mode=cfg.input_mode, head=cfg.head, head_dim=cfg.head_dim,
-                     head_act=cfg.head_act).to(device)
+    model = build_model(cfg).to(device)
     if cfg.init_from:
         init_model_from(model, cfg, cfg.init_from)  # weights AND the centering stats from the checkpoint
-    else:
+    elif cfg.model == "gru":
         model.fit_input_stats(train_tokens, seed=cfg.seed)  # centering stats from TRAIN only, saved with the model
 
-    print(f"input centering: global scale {model.input_scale.item():.3f}")
+    if cfg.model == "gru":
+        print(f"input centering: global scale {model.input_scale.item():.3f}")
 
     rollout = RolloutCheck(cfg, device) if cfg.rollout_eval else None
 

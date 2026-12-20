@@ -73,13 +73,6 @@ class TokenGRU(nn.Module):
     - Causal: logits at t depend only on inputs at times <= t.
     - Stateful: running L steps in one call equals running them in chunks, passing h along.
     - `forward_embedded` must let gradients reach `z` (needed for straight-through feedback).
-
-    Hints:
-    - Scale of the input: see `fit_input_stats`. (The original hint here suggested LayerNorm; that
-      was wrong, it collapsed the model. See the note above `fit_input_stats`.)
-    - The head maps hidden -> 8*8*K numbers; reshape to (B, L, 8, 8, K). With K = 512 that is
-      32,768 outputs per step: the head is most of the parameter count. That is expected.
-    - Reuse StateGRU's pattern (worldmodel/models/state_dynamics.py): one-hot actions, batch_first.
     """
 
     def __init__(

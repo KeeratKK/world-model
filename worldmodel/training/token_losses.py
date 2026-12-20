@@ -16,6 +16,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from worldmodel.models.token_transformer import TokenTransformer
+
 
 def loss_fn(model: nn.Module, tokens: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Mean per-cell cross-entropy for next-frame prediction, with teacher forcing.
@@ -31,10 +33,22 @@ def loss_fn(model: nn.Module, tokens: torch.Tensor, actions: torch.Tensor) -> tu
     tokens[:, 1:]. Same structure as `loss_fn` in state_losses.py.
     """
 
-    logits, _ = model(tokens[:, :-1], actions)
+    logits = next_frame_logits(model, tokens, actions)
     loss = nn.functional.cross_entropy(logits.permute(0, 4, 1, 2, 3), tokens[:, 1:])
 
     return loss, logits
+
+
+def next_frame_logits(model: nn.Module, tokens: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+    """Teacher-forced logits (B, L, 8, 8, K) for frames 1..L of a (B, L+1) window, for either model.
+
+    The GRU reads frames 0..L-1 and predicts each next frame whole. The transformer predicts in
+    raster order, so it also reads frame L (its earlier cells are context for its later cells) and
+    takes the whole window.
+    """
+    if isinstance(model, TokenTransformer):
+        return model(tokens, actions)
+    return model(tokens[:, :-1], actions)[0]
 
 
 def train_step(

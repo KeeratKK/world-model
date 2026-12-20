@@ -1,0 +1,23 @@
+# Step 6: causal transformer, teacher forcing only (design agreed 2026-12-18).
+# Size matched to the step 5 GRU (5.8M parameters): d_model 256, 7 layers, 4 heads (~5.7M here).
+# Windows of 9 frames: 8 context + the predicted frame, the same context the D36 rollout eval uses.
+# Timing (stock nn.TransformerEncoder, same size, M4 Pro mps): ~350 ms/step at batch 32 -> ~2 h.
+data: data/v2
+tokens: data/v2_tokens
+name: token_transformer
+model: transformer
+input_mode: codebook  # frozen codebook rows -> Linear, the GRU's input information (D31)
+d_model: 256
+n_layers: 7
+n_heads: 4
+dropout: 0.1  # IRIS's value
+max_frames: 9
+window: 8  # transitions per window, train and val (9 frames)
+warmup: 7  # acc_changed_late = the last position only: frame 8 predicted from 8 full frames
+batch_size: 32
+lr: 3e-4
+warmup_steps: 1000
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
+eval_chunk: 50
