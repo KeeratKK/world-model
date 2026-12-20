@@ -57,7 +57,8 @@ def naive_imagine(model, context, actions, horizon):
 
 
 def test_layer_cache_appends_along_the_sequence():
-    cache = LayerCache()
+    cache = LayerCache(max_len=5)
+    assert cache.k is None and cache.v is None, "an empty cache has no keys yet"
     k, v = torch.randn(2, 4, 5, 8), torch.randn(2, 4, 5, 8)
     k1, v1 = cache.append(k[:, :, :3], v[:, :, :3])
     assert torch.equal(k1, k[:, :, :3]) and torch.equal(v1, v[:, :, :3])
@@ -66,11 +67,23 @@ def test_layer_cache_appends_along_the_sequence():
     assert torch.equal(cache.k, k) and torch.equal(cache.v, v)
 
 
+def test_layer_cache_is_preallocated():
+    """Written in place into one buffer per tensor: appending must not reallocate (that was the 2x
+    slowdown of torch.cat, measured 2026-12-20), and must refuse to overflow."""
+    cache = LayerCache(max_len=6)
+    k, v = torch.randn(2, 4, 6, 8), torch.randn(2, 4, 6, 8)
+    k1, _ = cache.append(k[:, :, :4], v[:, :, :4])
+    k2, _ = cache.append(k[:, :, 4:5], v[:, :, 4:5])
+    assert k1.data_ptr() == k2.data_ptr(), "the returned keys should be views of the same buffer"
+    with pytest.raises(ValueError):
+        cache.append(k[:, :, :2], v[:, :, :2])  # 5 + 2 > 6
+
+
 def test_cached_attention_equals_full_attention():
     torch.manual_seed(0)
     attn = CausalSelfAttention(DM, 4).eval()
     x = torch.randn(2, 9, DM)
-    cache = LayerCache()
+    cache = LayerCache(max_len=9)
     parts = [attn(x[:, :6], cache)] + [attn(x[:, i : i + 1], cache) for i in range(6, 9)]
     torch.testing.assert_close(torch.cat(parts, dim=1), attn(x), atol=1e-5, rtol=1e-5)
 
@@ -89,7 +102,7 @@ def test_prefill_and_steps_match_the_full_forward(C):
 
     logits, caches = prefill(m, tokens[:, :C], a)
     assert logits.shape == (B, K) and len(caches) == LAYERS
-    assert caches[0].k.shape[2] == 65 * C
+    assert caches[0].k.shape[2] == 65 * C, "k is the FILLED part of the buffer"
     got = [logits]
     for c in range(63):
         got.append(step(m, new[:, c], c, C, caches))

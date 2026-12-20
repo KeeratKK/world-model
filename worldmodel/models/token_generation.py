@@ -41,14 +41,14 @@ def prefill(
     returns: logits (B, K) for cell 0 of the new frame, and one filled LayerCache per block
     """
 
-    C = frames.shape[1]
+    _ ,C, H, W = frames.shape
 
     if C > model.max_frames - 1:
         raise ValueError(f"Context window C of {C} is greater than {model.max_frames - 1}")
 
     z = model._embed_sequence(frames, actions, append_last_frame=False)
 
-    caches = [LayerCache() for _ in model.blocks]
+    caches = [LayerCache((H * W + 1)*C + H * W - 1) for _ in model.blocks]
     for block, cache in zip(model.blocks, caches):
         z = block(z, cache)
 

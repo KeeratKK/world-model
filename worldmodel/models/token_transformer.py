@@ -55,25 +55,43 @@ class LayerCache:
 
     append(k_new, v_new) adds the new positions along the sequence axis, stores the result, and
     returns the full (k, v), which is what the attention then uses.
-
-    Hint for the attention: there are two cases. Prefill (empty cache, many tokens) needs the causal
-    mask as usual. A step (one token, everything cached is in its past) needs NO mask. Passing
-    is_causal=True in a step is a silent bug: PyTorch lines the mask up with the START of the keys,
-    so the new token would see only position 0.
     """
 
-    def __init__(self):
-        self.k: torch.Tensor | None = None
-        self.v: torch.Tensor | None = None
+    def __init__(self, max_len: int):
+        self.max_len = max_len
+        self.length = 0
+
+        self.k_buf = self.v_buf = None
+
+    @property
+    def k(self) -> torch.Tensor | None:
+        if self.length == 0:
+            return None
+        return self.k_buf[:, :, :self.length, :]
+
+    @property
+    def v(self) -> torch.Tensor | None:
+            if self.length == 0:
+                return None
+            return self.v_buf[:, :, :self.length, :]
 
     def append(self, k_new: torch.Tensor, v_new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
-        if self.k is None:
-            self.k = k_new
-            self.v = v_new
-        else:
-            self.k = torch.cat([self.k, k_new], dim=2)
-            self.v = torch.cat([self.v, v_new], dim=2)
+        n = k_new.shape[2]
+
+        if self.length + n > self.max_len:
+            raise ValueError("KV Cache Capacity has been Exceeded")
+
+        if self.k_buf is None:
+            shape = (*k_new.shape[:2], self.max_len, k_new.shape[3])
+
+            self.k_buf = k_new.new_empty(shape)
+            self.v_buf = v_new.new_empty(shape)
+
+        self.k_buf[:, :, self.length : self.length + n] = k_new
+        self.v_buf[:, :, self.length : self.length + n] = v_new
+
+        self.length += n
 
         return self.k, self.v
 
