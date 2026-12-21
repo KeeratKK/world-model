@@ -193,3 +193,67 @@ def test_no_gradients():
     context, a = batch(2, 2)
     generate_frame(m, context, a)
     assert all(p.grad is None and p.requires_grad for p in m.parameters())
+
+
+# ---- nucleus (top-p) sampling -------------------------------------------------------------------
+# Rule: apply the temperature, then keep the SMALLEST set of most likely codes whose total probability
+# reaches top_p (the code that crosses the threshold is kept), renormalize, sample. top_p = 1 keeps
+# every code (plain sampling); temperature 0 is argmax whatever top_p is.
+
+
+def nucleus_freq(logits, temperature, top_p, n=40000, seed=0):
+    out = sample_token(logits.expand(n, len(logits)), temperature, torch.Generator().manual_seed(seed), top_p=top_p)
+    return torch.bincount(out, minlength=len(logits)) / n
+
+
+@pytest.mark.parametrize(
+    "temperature,top_p,want",
+    [
+        # softmax([2, 1, 0, -1]) = [0.644, 0.237, 0.087, 0.032]; cumulative 0.644, 0.881 -> keep 2
+        (1.0, 0.85, [0.731, 0.269, 0.0, 0.0]),
+        # cumulative 0.644 >= 0.6 -> only the top code
+        (1.0, 0.6, [1.0, 0.0, 0.0, 0.0]),
+        # temperature FIRST: softmax([1, .5, 0, -.5]) = [0.475, 0.288, 0.175, 0.106]; cumulative .764, .939 -> keep 3
+        (2.0, 0.85, [0.506, 0.307, 0.186, 0.0]),
+    ],
+)
+def test_top_p_frequencies(temperature, top_p, want):
+    freq = nucleus_freq(torch.tensor([2.0, 1.0, 0.0, -1.0]), temperature, top_p)
+    torch.testing.assert_close(freq, torch.tensor(want), atol=0.015, rtol=0.0)
+
+
+def test_top_p_one_is_plain_sampling():
+    logits = torch.randn(200, K)
+    a = sample_token(logits, 1.0, torch.Generator().manual_seed(3))
+    b = sample_token(logits, 1.0, torch.Generator().manual_seed(3), top_p=1.0)
+    assert torch.equal(a, b), "top_p=1.0 must give exactly the plain sampling result"
+
+
+def test_top_p_is_per_row():
+    """Each row gets its own nucleus: a peaked row keeps one code, a flat row keeps all of them."""
+    peaked = torch.tensor([10.0, 0.0, 0.0, 0.0])
+    flat = torch.zeros(4)
+    logits = torch.stack([peaked, flat]).repeat(20000, 1)
+    out = sample_token(logits, 1.0, torch.Generator().manual_seed(0), top_p=0.9).reshape(20000, 2)
+    assert (out[:, 0] == 0).all()
+    torch.testing.assert_close(torch.bincount(out[:, 1], minlength=4) / 20000, torch.full((4,), 0.25), atol=0.015, rtol=0)
+
+
+def test_top_p_ignored_when_greedy():
+    logits = torch.randn(50, K)
+    assert torch.equal(sample_token(logits, 0.0, top_p=0.5), logits.argmax(-1))
+
+
+@pytest.mark.parametrize("top_p", [0.0, -0.1, 1.5])
+def test_top_p_rejects_bad_values(top_p):
+    with pytest.raises(ValueError):
+        sample_token(torch.randn(2, K), 1.0, top_p=top_p)
+
+
+def test_tiny_top_p_rollout_is_greedy():
+    """With a nucleus of one code everywhere, sampling IS greedy: checks top_p reaches every cell."""
+    m = make()
+    context, a = batch(2, 4)
+    g = torch.Generator().manual_seed(0)
+    torch.testing.assert_close(imagine_transformer(m, context, a, temperature=1.0, generator=g, top_p=1e-6),
+                               imagine_transformer(m, context, a))

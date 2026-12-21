@@ -50,10 +50,11 @@ def build_token_model(cfg: dict) -> TokenGRU | TokenTransformer:
 
 
 def imagine_any(model, context: torch.Tensor, actions: torch.Tensor, temperature: float = 0.0,
-                generator: torch.Generator | None = None) -> torch.Tensor:
-    """`imagine` for either model, same contract. The GRU only decodes greedily (temperature 0)."""
+                generator: torch.Generator | None = None, **sampling) -> torch.Tensor:
+    """`imagine` for either model, same contract. The GRU only decodes greedily (temperature 0).
+    Extra keyword arguments (e.g. top_p) go to imagine_transformer."""
     if isinstance(model, TokenTransformer):
-        return imagine_transformer(model, context, actions, temperature, generator)
+        return imagine_transformer(model, context, actions, temperature, generator, **sampling)
     if temperature != 0:
         raise ValueError("the GRU's imagine is greedy only")
     return imagine(model, context, actions)
@@ -116,7 +117,8 @@ def _decode_sequences(tokenizer, frames: torch.Tensor, chunk: int) -> np.ndarray
 
 
 def token_rollout_states(model, tokenizer, w: dict, device, batch: int = 500, chunk: int = 4096,
-                         temperature: float = 0.0, generator: torch.Generator | None = None) -> np.ndarray:
+                         temperature: float = 0.0, generator: torch.Generator | None = None,
+                         **sampling) -> np.ndarray:
     """imagine on every window, then decode: (M, H+1, 8). k = 0 is the decoded last context frame.
 
     Puts the model in eval mode and restores its previous mode afterwards. temperature > 0 samples
@@ -126,7 +128,7 @@ def token_rollout_states(model, tokenizer, w: dict, device, batch: int = 500, ch
     model.eval()
     context = torch.from_numpy(w["context"]).long().to(device)
     acts = torch.from_numpy(w["tok_actions"]).long().to(device)
-    preds = torch.cat([imagine_any(model, context[i : i + batch], acts[i : i + batch], temperature, generator)
+    preds = torch.cat([imagine_any(model, context[i : i + batch], acts[i : i + batch], temperature, generator, **sampling)
                        for i in range(0, len(context), batch)])  # (M, H, 8, 8)
     model.train(was_training)
     return _decode_sequences(tokenizer, torch.cat([context[:, -1:], preds], dim=1), chunk)

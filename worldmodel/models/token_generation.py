@@ -91,7 +91,7 @@ def step(
 
 
 def sample_token(
-    logits: torch.Tensor, temperature: float, generator: torch.Generator | None = None
+    logits: torch.Tensor, temperature: float, generator: torch.Generator | None = None, top_p: float = 1.0,
 ) -> torch.Tensor:
     """logits (B, K) -> one code per row, (B,) int64.
 
@@ -104,11 +104,27 @@ def sample_token(
 
     if temperature == 0:
         return logits.argmax(dim=-1)
+
+    if not 0.0 < top_p <= 1.0:
+        raise ValueError("top_p must be in (0, 1.0]")
     
     elif temperature < 0:
         raise ValueError(f"Temperature must be nonnegative, instead got {temperature}")
 
     probs = torch.softmax(logits / temperature, dim=-1)
+
+    if top_p < 1.0:
+        sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+
+        # As soon as we get to top_p we are done
+        remove_mask = cum_probs - sorted_probs >= top_p
+
+        sorted_probs[remove_mask] = 0.0
+
+        # Map back to original positions
+        probs = torch.zeros_like(probs).scatter(-1, sorted_indices, sorted_probs)
+
     return torch.multinomial(probs, generator=generator, num_samples=1).squeeze(-1)
 
 @torch.no_grad()
@@ -118,18 +134,19 @@ def generate_frame(
     actions: torch.Tensor,
     temperature: float = 0.0,
     generator: torch.Generator | None = None,
+    top_p: float = 1.0,
 ) -> torch.Tensor:
     """The next frame, (B, 8, 8) int64: one prefill, then 63 steps. Arguments as in prefill."""
 
     B, C, H, W = frames.shape
     cell_zero, caches = prefill(model, frames, actions)
 
-    next_frame_tokens = [sample_token(cell_zero, temperature, generator)]
+    next_frame_tokens = [sample_token(cell_zero, temperature, generator, top_p)]
     prev_token = next_frame_tokens[0]
 
     for raster_idx in range(H*W-1):
         next_cell_logits = step(model, prev_token, raster_idx, C, caches)
-        next_token = sample_token(next_cell_logits, temperature, generator)
+        next_token = sample_token(next_cell_logits, temperature, generator, top_p)
 
         next_frame_tokens.append(next_token)
         prev_token = next_token
@@ -147,6 +164,7 @@ def imagine_transformer(
     actions: torch.Tensor,
     temperature: float = 0.0,
     generator: torch.Generator | None = None,
+    top_p: float = 1.0,
 ) -> torch.Tensor:
     """Predict H frames, feeding each generated frame back in. Same contract as the GRU's `imagine`.
 
@@ -170,7 +188,7 @@ def imagine_transformer(
         frames = context[:, -window_size:]
         frame_actions = actions[:, C - window_size + h : C + h]
 
-        next_frame = generate_frame(model, frames, frame_actions, temperature, generator)
+        next_frame = generate_frame(model, frames, frame_actions, temperature, generator, top_p)
         generated.append(next_frame)
 
         context = torch.cat([context, next_frame[:, None, :, :]], dim=1)

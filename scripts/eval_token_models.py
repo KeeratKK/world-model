@@ -20,7 +20,11 @@ Methods:
     tokenizer_floor               the TRUE future tokens, decoded: the error a perfect token model
                                   would still have (tokenizer noise, ~0.12 px). Lower bound for
                                   every token model.
-    <token run names>             `imagine` with argmax feedback
+    <token run names>             `imagine` with argmax feedback (greedy)
+    <name> T=<t> [p=<p>]          transformer runs only, with --temperatures: sampled rollouts, --samples
+                                  per window, stacked as extra windows (the true states repeated), so
+                                  medians and rates are over windows x samples. Each sample's median is
+                                  also printed, to show the sampling noise.
 
 Writes to --out (default runs/token_eval/):
     curves.json        every summary, per split / method (horizon_summary output)
@@ -54,6 +58,7 @@ from worldmodel.eval.token_rollout import (  # noqa: E402
     make_burn_in_windows,
     token_rollout_states,
 )
+from worldmodel.models.token_transformer import TokenTransformer  # noqa: E402
 from worldmodel.training.device import pick_device, seed_everything  # noqa: E402
 
 
@@ -135,6 +140,11 @@ def main():
     p.add_argument("--persist", type=int, default=3)
     p.add_argument("--batch", type=int, default=500, help="windows per imagine call")
     p.add_argument("--chunk", type=int, default=4096, help="frames per decode call")
+    p.add_argument("--temperatures", type=float, nargs="*", default=[],
+                   help="also run sampled rollouts of transformer runs at these temperatures")
+    p.add_argument("--top-p", type=float, default=1.0, help="nucleus sampling for the sampled rollouts")
+    p.add_argument("--samples", type=int, default=3, help="sampled rollouts per window")
+    p.add_argument("--no-greedy", action="store_true", help="skip the greedy rollouts of token runs")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default="auto")
     p.add_argument("--out", type=Path, default=Path("runs/token_eval"))
@@ -165,14 +175,33 @@ def main():
         for name, model, norm in state_models:
             preds[name] = _state_eval.model_predictor(model, norm, device)(w["s0"], w["actions"])
         preds["tokenizer_floor"] = floor_states(tokenizer, w, device, args.chunk)
+        truth = {}
         for name, model in token_models:
-            t = time.time()
-            preds[name] = token_rollout_states(model, tokenizer, w, device, args.batch, args.chunk)
-            print(f"  {name}: rollouts + decode in {time.time() - t:.0f}s")
+            if not args.no_greedy:
+                t = time.time()
+                preds[name] = token_rollout_states(model, tokenizer, w, device, args.batch, args.chunk)
+                print(f"  {name}: rollouts + decode in {time.time() - t:.0f}s")
+            if not isinstance(model, TokenTransformer):
+                continue
+            for temp in args.temperatures:
+                label = f"{name} T={temp:g}" + (f" p={args.top_p:g}" if args.top_p < 1 else "")
+                runs = []
+                for i in range(args.samples):
+                    t = time.time()
+                    g = torch.Generator(device=device).manual_seed(args.seed * 1000 + i)
+                    extra = {"top_p": args.top_p} if args.top_p < 1 else {}
+                    runs.append(token_rollout_states(model, tokenizer, w, device, args.batch, args.chunk,
+                                                     temperature=temp, generator=g, **extra))
+                    one = horizon_summary(runs[-1], w["true"], cfg, threshold, persist=args.persist)
+                    print(f"  {label} sample {i}: {time.time() - t:.0f}s | median ball k=25 "
+                          f"{one['ball']['all']['median'][25]:.2f} k=50 {one['ball']['all']['median'][50]:.2f} | "
+                          f"ball missing k=50 {one['ball']['all']['missing'][50]:.3f}", flush=True)
+                preds[label] = np.concatenate(runs)
+                truth[label] = np.concatenate([w["true"]] * args.samples)
 
         curves[split] = {}
         for m, pred in preds.items():
-            s = horizon_summary(pred, w["true"], cfg, threshold, persist=args.persist)
+            s = horizon_summary(pred, truth.get(m, w["true"]), cfg, threshold, persist=args.persist)
             curves[split][m] = s
             row = "  ".join(f"k={k}: {s['agent']['all']['median'][k]:6.2f} / {s['ball']['all']['median'][k]:6.2f}"
                             for k in REPORT_STEPS if k <= args.horizon)
