@@ -138,3 +138,18 @@ def floor_states(tokenizer, w: dict, device, chunk: int = 4096) -> np.ndarray:
     """The TRUE future tokens, decoded: what a perfect token model would still score."""
     frames = torch.from_numpy(np.concatenate([w["context"][:, -1:], w["future"]], axis=1)).long().to(device)
     return _decode_sequences(tokenizer, frames, chunk)
+
+
+def ball_loss_rates(pred: np.ndarray) -> dict[str, float]:
+    """How often a rollout loses the ball, and whether it comes back. pred: (M, H+1, 8), k = 0 the
+    last context frame, NaN ball position = missing.
+
+    vanish:  share of windows where the ball is missing at some step 1..H
+    recover: of the windows that lose it before step H, the share where it is present again at any
+             later step (NaN if no window loses it)
+    """
+    missing = np.isnan(pred[:, 1:, 4:6]).any(-1)
+    seen_missing = np.cumsum(missing, axis=1) > 0
+    lost = missing[:, :-1].any(1)
+    back = (seen_missing[:, :-1] & ~missing[:, 1:]).any(1)
+    return {"vanish": float(missing.any(1).mean()), "recover": float(back[lost].mean()) if lost.any() else float("nan")}

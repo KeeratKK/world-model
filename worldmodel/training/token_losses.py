@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from worldmodel.models.token_transformer import TokenTransformer
+from worldmodel.data.corruption import CorruptionPool
 
 
 def loss_fn(model: nn.Module, tokens: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -205,3 +206,83 @@ def corrupted_loss(
     loss = nn.functional.cross_entropy(logits.permute(0, 4, 1, 2, 3), targets)
 
     return loss, logits
+
+
+def masked_corruption_loss(
+    model: nn.Module,
+    tokens: torch.Tensor,
+    replacement: torch.Tensor,
+    m: torch.Tensor,
+    actions: torch.Tensor,
+    corrupt_inputs: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transformer loss with the m most recent context frames corrupted (designed 2026-12-20).
+
+    tokens:      (B, F, 8, 8) int64 true tokens; frames 0..F-2 are context, frame F-1 is the final one
+    replacement: (B, F, 8, 8) int64, aligned with tokens: replacement[b, t] is the corrupted version
+                 of frame t. Only the frames marked by m may be read; the others can hold anything.
+    m:           (B,) int64, 0 <= m <= F-2. In window b, frames F-1-m[b] .. F-2 are corrupted.
+    actions:     (B, F-1) int64
+    corrupt_inputs: False = the twin control: the model reads the TRUE tokens everywhere, but the
+                 loss skips exactly the same frames. Otherwise the control would train on more targets.
+    returns: (loss, logits)
+             logits: (B, F-1, 8, 8, K) from ONE model call; logits[:, t] scores frame t+1
+             loss:   mean cross-entropy against the TRUE tokens, over all cells of all frames that
+                     are not corrupted, frame 0 excluded (it has no prediction). Every such cell in
+                     the batch weighs the same, so windows with a small m contribute more cells.
+
+    Why corrupted frames get no loss: the model reads the frame it predicts (raster order). If the
+    top half of a deleted ball is in the input and the true bottom half is the target, the loss
+    teaches "a ball can start halfway down". The final frame is always clean and always counts.
+    """
+
+    _, F, H, W = tokens.shape
+
+    cols = torch.arange(F, device=tokens.device)[None, :]
+    corrupt_mask = (cols >= F - 1 - m[:, None]) & (cols <= F - 2)
+
+    if corrupt_inputs:
+        frames = tokens.clone()
+        frames[corrupt_mask] = replacement[corrupt_mask]
+    else:
+        frames = tokens
+
+    logits = model(frames, actions)
+
+    # The frames that were corrupt do not get included in our loss
+    loss_mask = ~corrupt_mask[:, 1:]
+
+    cell_losses = nn.functional.cross_entropy(logits[loss_mask].reshape(-1, model.num_codes), tokens[:, 1:][loss_mask].reshape(-1), reduction="none")
+    loss = cell_losses.mean()
+
+    return loss, logits
+
+
+def pool_train_step(
+    model: nn.Module, optimizer: torch.optim.Optimizer, pool: CorruptionPool, step: int, corrupt_inputs: bool = True
+) -> float:
+    """One update on the pool's batch for optimizer step `step`. Returns the loss as a float.
+
+    pool: worldmodel.data.corruption.CorruptionPool (its docstring lists what you can use)
+    step: 1-based, as in the training loop: 1, 2, ..., pool.phases * pool.steps_per_phase
+    """
+
+    model.train()
+    optimizer.zero_grad()
+
+    step_idx = step - 1
+    phase_pos = step_idx // pool.steps_per_phase
+    batch_idx = step_idx % pool.steps_per_phase
+
+    batch_rows = slice(batch_idx * pool.batch_size, batch_idx * pool.batch_size + pool.batch_size)
+
+    if pool.phase != phase_pos:
+        pool.load(phase_pos, model)
+
+    tokens, replacement, m, actions = pool.batch(batch_rows)
+    loss, _ = masked_corruption_loss(model, tokens, replacement, m, actions, corrupt_inputs)
+
+    loss.backward()
+    optimizer.step()
+
+    return loss.item()
