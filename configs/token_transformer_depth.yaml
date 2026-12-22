@@ -1,0 +1,35 @@
+# Step 6: corrupted context + rollout-depth labels per context frame (D50, worldmodel/data/corruption.py).
+# Same windows, order and schedule as token_transformer_corrupt.yaml and its control; 8% of windows go to
+# m = 6-7 and 3.75% get deep labels. Run it in two parts (stop_step=10000, then resume_from; D48).
+# Decided BEFORE the run (2026-12-21), against token_transformer_corrupt_control_p2 on val:
+#   1. ff_clean back near 0.134 and agent median at k=1 near 0.34 px (the damage is gone)
+#   2. ball missing at k=50 below 1%
+#   3. ball median at k=25 below 6.00 px
+# 1 and 2 without 3: distrust was not the main cause of drift.
+data: data/v2
+tokens: data/v2_tokens
+name: token_transformer_depth
+init_from: runs/token_transformer/model_best.pt
+model: transformer
+input_mode: codebook
+d_model: 256
+n_layers: 7
+n_heads: 4
+dropout: 0.1
+max_frames: 9
+window: 8
+warmup: 7
+corruption: pool
+depth_labels: true
+pool_phases: 2
+pool_phase0: runs/corruption_pool/depth_phase0.npz
+batch_size: 32
+lr: 1e-4  # a third of the teacher-forced run's: fine-tuning
+warmup_steps: 500
+weight_decay: 1e-4
+steps: 20000
+eval_every: 2000
+eval_chunk: 50
+rollout_eval: true
+rollout_every_nth: 3  # 500 of the 1500 val windows, ~2 min per check
+select_by: rollout

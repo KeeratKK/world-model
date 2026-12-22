@@ -1,5 +1,5 @@
-"""Steps 5-6: train a token dynamics model, `model: gru` (TokenGRU) or `model: transformer`
-(TokenTransformer). GRU: teacher forcing, argmax feedback (feedback_steps > 0) or self-corruption
+"""Steps 5-6: train a token dynamics model, `model: gru` (TokenGRU), `model: transformer`
+(TokenTransformer, raster order) or `model: parallel` (ParallelTokenTransformer, teacher forcing only). GRU: teacher forcing, argmax feedback (feedback_steps > 0) or self-corruption
 (corrupt_max_rate > 0). Transformer: teacher forcing, or corrupted context from a precomputed pool
 (corruption: pool | control, design in worldmodel/data/corruption.py).
 
@@ -20,6 +20,8 @@ Validation is teacher-forced, on fixed val windows of the training length (non-o
 With corruption != "" metrics.csv also has the loss on the final frame by window kind, on fixed
 corrupted windows generated once by the init checkpoint: ff_clean / ff_generated / ff_deleted (val) and
 tr_ff_* (the first training windows, seen at the start). A tr_ff / ff gap that grows = memorization.
+With depth_labels also ff_generated_deep (m = 6-7) and ff_deleted_deep (deep labels); ff_clean is then still
+scored on the same windows as without it, ff_generated / ff_deleted on nearly the same.
 """
 
 import argparse
@@ -33,15 +35,16 @@ import numpy as np
 import torch
 
 from worldmodel.config import load_config, save_config
-from worldmodel.data.corruption import (CLEAN, DELETED, GENERATED, CorruptionPool, build_replacements, error_by_m,
-                                        full_window, gather_windows, make_plan)
+from worldmodel.data.corruption import (CLEAN, DELETED, GENERATED, MAX_M, CorruptionPool, build_replacements, error_by_m,
+                                        deep_labelled, depth_labels, full_window, gather_windows, make_plan)
 from worldmodel.data.tokens import check_aligned, load_codebook, load_split_tokens, load_token_manifest
 from worldmodel.data.transitions import load_split_states, sample_windows
 from worldmodel.env.physics import PhysicsConfig
 from worldmodel.data.episodes import load_manifest
 from worldmodel.eval.horizon import horizon_summary
 from worldmodel.eval.token_metrics import AccuracyCounter, object_cell_masks
-from worldmodel.eval.token_rollout import ball_loss_rates, load_tokenizer, make_burn_in_windows, token_rollout_states
+from worldmodel.eval.token_rollout import RECOVERY_BUCKETS, ball_loss_rates, ball_recovery_buckets, load_tokenizer, make_burn_in_windows, token_rollout_states
+from worldmodel.models.parallel_transformer import ParallelTokenTransformer
 from worldmodel.models.token_dynamics import TokenGRU
 from worldmodel.models.token_transformer import TokenTransformer
 from worldmodel.training.csv_logger import CSVLogger
@@ -59,14 +62,14 @@ class TokenTrainConfig:
     out_dir: str = "runs"
     seed: int = 0
     device: str = "auto"  # auto = cuda -> mps -> cpu
-    model: str = "gru"  # "gru" (TokenGRU, step 5) or "transformer" (TokenTransformer, step 6)
+    model: str = "gru"  # "gru" (step 5), "transformer" (raster) or "parallel" (all 64 cells at once, D54)
     input_mode: str = "codebook"  # "codebook" (frozen z_q) or "learned" (the ablation)
-    # ---- transformer only ----
+    # ---- transformer and parallel ----
     d_model: int = 256
     n_layers: int = 7
     n_heads: int = 4
     dropout: float = 0.1
-    max_frames: int = 9  # frames per window the transformer accepts (8 context + the predicted one)
+    max_frames: int = 9  # most frames forward reads: raster 9 (8 context + the predicted one), parallel 8 (context only)
     # ---- GRU only ----
     hidden: int = 512
     num_layers: int = 1
@@ -108,6 +111,7 @@ class TokenTrainConfig:
     resume_warmup: int = 200  # LR ramp after a resume, because Adam's moments start empty
     stop_step: int = 0  # stop here, but keep the LR schedule and pool plan of `steps` (0 = run to the end)
     corrupt_eval_windows: int = 1000  # val and train windows for the ff_* columns
+    depth_labels: bool = False  # rollout-depth label per context frame + the depth mix of windows (D50)
 
 
 def parse_config() -> TokenTrainConfig:
@@ -225,6 +229,7 @@ def validate(model, val: dict, chunk: int, warmup: int) -> dict:
 ARCH_FIELDS = {
     "gru": ["tokenizer_sha256", "input_mode", "hidden", "num_layers", "head", "head_dim", "head_act"],
     "transformer": ["tokenizer_sha256", "input_mode", "d_model", "n_layers", "n_heads", "max_frames"],
+    "parallel": ["tokenizer_sha256", "input_mode", "d_model", "n_layers", "n_heads", "max_frames"],
 }
 
 
@@ -235,25 +240,32 @@ def build_model(cfg: TokenTrainConfig):
                         head=cfg.head, head_dim=cfg.head_dim, head_act=cfg.head_act)
     if cfg.model == "transformer":
         return TokenTransformer(codebook, d_model=cfg.d_model, n_layers=cfg.n_layers, n_heads=cfg.n_heads,
-                                dropout=cfg.dropout, max_frames=cfg.max_frames, input_mode=cfg.input_mode)
-    raise ValueError(f"model must be 'gru' or 'transformer', got {cfg.model!r}")
+                                dropout=cfg.dropout, max_frames=cfg.max_frames, input_mode=cfg.input_mode,
+                                depth_labels=cfg.depth_labels)
+    if cfg.model == "parallel":
+        return ParallelTokenTransformer(codebook, d_model=cfg.d_model, n_layers=cfg.n_layers, n_heads=cfg.n_heads,
+                                        dropout=cfg.dropout, max_frames=cfg.max_frames, input_mode=cfg.input_mode)
+    raise ValueError(f"model must be 'gru', 'transformer' or 'parallel', got {cfg.model!r}")
 
 
 def check_transformer_config(cfg: TokenTrainConfig) -> None:
-    """Settings that belong to only one of the two models."""
+    """Settings that belong to only some of the models."""
     if cfg.corruption not in ("", "pool", "control"):
         raise ValueError(f"corruption must be '', 'pool' or 'control', got {cfg.corruption!r}")
     if cfg.corruption and (cfg.model != "transformer" or not cfg.init_from):
         raise ValueError("corruption needs model=transformer and init_from (a trained model generates the frames)")
     if cfg.corruption and ((cfg.train_window or cfg.window) != 8 or cfg.max_frames != 9):
         raise ValueError("corruption: the pool's windows have 9 frames, so window=8 and max_frames=9")
-    if cfg.model != "transformer":
+    if cfg.depth_labels and cfg.corruption != "pool":
+        raise ValueError("depth_labels needs corruption=pool: without generated frames every label is 0")
+    if cfg.model not in ("transformer", "parallel"):
         return
     if cfg.feedback_steps > 0 or cfg.corrupt_max_rate > 0:
-        raise ValueError("transformer: use corruption=pool; feedback_steps and corrupt_max_rate are GRU only")
+        raise ValueError(f"{cfg.model}: feedback_steps and corrupt_max_rate are GRU only")
     for name, w in (("window", cfg.window), ("train_window", cfg.train_window or cfg.window)):
-        if w + 1 > cfg.max_frames:
-            raise ValueError(f"transformer: {name}={w} needs {w + 1} frames > max_frames={cfg.max_frames}")
+        read = w + 1 if cfg.model == "transformer" else w  # the raster model also reads the frame it predicts
+        if read > cfg.max_frames:
+            raise ValueError(f"{cfg.model}: {name}={w} reads {read} frames > max_frames={cfg.max_frames}")
 
 
 ROLLOUT_KEYS = {  # metrics.csv column -> (body, statistic, step k)
@@ -280,7 +292,13 @@ def init_model_from(model, cfg: TokenTrainConfig, path: str) -> None:
     if mismatched:
         raise ValueError(f"{path} does not match this config (checkpoint, config): {mismatched}")
     
-    model.load_state_dict(ckpt["model"])
+    # A model with depth labels may start from one without: its depth_emb then stays at zero.
+    adds_depth = cfg.depth_labels and not ckpt["config"].get("depth_labels", False)
+    if ckpt["config"].get("depth_labels", False) and not cfg.depth_labels:
+        raise ValueError(f"{path} has depth labels, this config doesn't")
+    missing, unexpected = model.load_state_dict(ckpt["model"], strict=False)
+    if unexpected or missing != (["depth_emb.weight"] if adds_depth else []):
+        raise ValueError(f"{path}: missing {missing}, unexpected {unexpected}")
     print(f"initialised from {path} (step {ckpt.get('step')})")
 
 
@@ -307,8 +325,8 @@ def make_replacement_builder(cfg: TokenTrainConfig, run_dir: Path, tokenizer_sha
                 meta = json.loads(str(z["meta"]))
                 if meta["checkpoint_sha256"] != hashlib.sha256(Path(generator).read_bytes()).hexdigest():
                     raise ValueError(f"{file} was generated by another checkpoint than {generator}")
-                if any(not np.array_equal(z[k], plan[k]) for k in plan):
-                    raise ValueError(f"{file} has other windows than this config (seed, steps, batch_size, phases)")
+                if any(k not in z or not np.array_equal(z[k], plan[k]) for k in plan):
+                    raise ValueError(f"{file} has other windows than this config (seed, steps, batch_size, phases, depth_labels)")
                 print(f"pool phase {phase}: {file}, {len(plan['m'])} windows", flush=True)
                 return z["replacements"]
         t = time.time()
@@ -345,7 +363,13 @@ class CorruptEval:
         x, a = gather_windows(tokens, actions, plan["episode"], plan["start"])
         self.tokens, self.actions = torch.from_numpy(x).to(device), torch.from_numpy(a).to(device)
         self.replacement = full_window(self.tokens, torch.from_numpy(repl.astype(np.int64)).to(device))
-        self.m, self.kind = torch.from_numpy(plan["m"]).to(device), plan["kind"]
+        self.m = torch.from_numpy(plan["m"]).to(device)
+        self.depth, self.groups = None, {name: plan["kind"] == k for name, k in self.KINDS.items()}
+        if "label_step" in plan:
+            self.depth = torch.from_numpy(depth_labels(plan["label_step"])).to(device)
+            for name, deep in (("generated", plan["m"] > MAX_M), ("deleted", deep_labelled(plan))):
+                self.groups[f"{name}_deep"] = self.groups[name] & deep
+                self.groups[name] = self.groups[name] & ~deep
 
     @torch.no_grad()
     def __call__(self, model, chunk: int = 100) -> dict:
@@ -353,11 +377,12 @@ class CorruptEval:
         out = []
         for i in range(0, len(self.tokens), chunk):
             s = slice(i, i + chunk)
-            _, logits = masked_corruption_loss(model, self.tokens[s], self.replacement[s], self.m[s], self.actions[s])
+            _, logits = masked_corruption_loss(model, self.tokens[s], self.replacement[s], self.m[s], self.actions[s],
+                                               depth=None if self.depth is None else self.depth[s])
             ce = torch.nn.functional.cross_entropy(logits[:, -1].permute(0, 3, 1, 2), self.tokens[s][:, -1], reduction="none")
             out.append(ce.mean((1, 2)).cpu())
         loss = torch.cat(out).numpy()
-        return {f"ff_{name}": float(loss[self.kind == k].mean()) for name, k in self.KINDS.items()}
+        return {f"ff_{name}": float(loss[rows].mean()) for name, rows in self.groups.items()}
 
 
 def build_corruption(cfg: TokenTrainConfig, run_dir: Path, tokenizer_sha256: str, model, train_tokens, train_actions, device):
@@ -365,10 +390,11 @@ def build_corruption(cfg: TokenTrainConfig, run_dir: Path, tokenizer_sha256: str
     if not cfg.corruption:
         return None, {}
     make = make_replacement_builder(cfg, run_dir, tokenizer_sha256, device) if cfg.corruption == "pool" else None
-    pool = CorruptionPool(train_tokens, train_actions, cfg.steps, cfg.batch_size, cfg.pool_phases, cfg.seed, make)
+    pool = CorruptionPool(train_tokens, train_actions, cfg.steps, cfg.batch_size, cfg.pool_phases, cfg.seed, make,
+                          cfg.depth_labels)
     n_eval = min(cfg.corrupt_eval_windows, pool.steps_per_phase * cfg.batch_size)
     tokenizer = load_tokenizer(cfg.tokenizer, device)
-    val_plan = make_plan(100, train_actions.shape[1], n_eval, 12345)  # fixed: not the run seed
+    val_plan = make_plan(100, train_actions.shape[1], n_eval, 12345, cfg.depth_labels)  # fixed: not the run seed
     train_plan = {k: v[:n_eval] for k, v in pool.phase_plan(0).items()}
     corrupt_evals = {"": CorruptEval(cfg, "val", val_plan, model, tokenizer, device),
                      "tr_": CorruptEval(cfg, "train", train_plan, model, tokenizer, device)}
@@ -396,7 +422,7 @@ class RolloutCheck:
     def __call__(self, model) -> dict:
         pred = token_rollout_states(model, self.tokenizer, self.w, self.device)
         s = horizon_summary(pred, self.w["true"], self.phys, self.THRESHOLD)
-        rates = {f"roll_ball_{k}": v for k, v in ball_loss_rates(pred).items()}
+        rates = {f"roll_ball_{k}": v for k, v in {**ball_loss_rates(pred), **ball_recovery_buckets(pred)}.items()}
         return {**{col: s[body]["all"][stat][k] for col, (body, stat, k) in ROLLOUT_KEYS.items()}, **rates}
 
 
@@ -555,6 +581,9 @@ def main():
                       f"div50 ball {r['roll_ball_div50']:.3f} agent {r['roll_agent_div50']:.3f} | "
                       f"ball missing k50 {r['roll_ball_miss50']:.3f} "
                       f"vanish {r['roll_ball_vanish']:.3f} recover {r['roll_ball_recover']:.3f}", flush=True)
+                print("             ball lost at step: back within 10 | " + " | ".join(
+                    f"{b.replace('_', '-')}: {r[f'roll_ball_back_{b}']}/{r[f'roll_ball_lost_{b}']}"
+                    for b in RECOVERY_BUCKETS), flush=True)
 
             free_gpu_cache()
             prev_loss_batch = []

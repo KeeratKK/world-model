@@ -28,7 +28,8 @@ Methods:
 
 Writes to --out (default runs/token_eval/):
     curves.json        every summary, per split / method (horizon_summary output)
-    summary.md         tables at k = 1, 10, 25, 50: median / mean / missing / diverged per body
+    summary.md         tables at k = 1, 10, 25, 50: median / mean / missing / diverged per body, and how often a
+                       lost ball comes back, by the step it was lost at
     horizon.png        median error vs horizon (rows agent / ball; columns splits)
     diverged.png       fraction of windows diverged by step k
 """
@@ -52,6 +53,8 @@ from worldmodel.data.transitions import load_split_states  # noqa: E402
 from worldmodel.env.physics import PhysicsConfig  # noqa: E402
 from worldmodel.eval.horizon import BASELINES, horizon_summary  # noqa: E402
 from worldmodel.eval.token_rollout import (  # noqa: E402
+    RECOVERY_BUCKETS,
+    ball_recovery_buckets,
     floor_states,
     load_token_run,
     load_tokenizer,
@@ -119,6 +122,13 @@ def summary_table(curves, methods, horizon) -> str:
                                    f"{s['diverged'][k]:.3f}" for k in steps)
                 lines.append(f"| {m} | {cells} |")
             lines.append("")
+        lines += ["### ball back within 10 steps / first lost at step", "",
+                  "| method | " + " | ".join(b.replace("_", "-") for b in RECOVERY_BUCKETS) + " |",
+                  "|---" * (len(RECOVERY_BUCKETS) + 1) + "|"]
+        for m in methods:
+            r = by_method[m]["ball_recovery"]
+            lines.append(f"| {m} | " + " | ".join(f"{r[f'back_{b}']} / {r[f'lost_{b}']}" for b in RECOVERY_BUCKETS) + " |")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -202,6 +212,7 @@ def main():
         curves[split] = {}
         for m, pred in preds.items():
             s = horizon_summary(pred, truth.get(m, w["true"]), cfg, threshold, persist=args.persist)
+            s["ball_recovery"] = ball_recovery_buckets(pred)
             curves[split][m] = s
             row = "  ".join(f"k={k}: {s['agent']['all']['median'][k]:6.2f} / {s['ball']['all']['median'][k]:6.2f}"
                             for k in REPORT_STEPS if k <= args.horizon)

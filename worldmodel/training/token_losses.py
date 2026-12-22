@@ -16,6 +16,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from worldmodel.models.parallel_transformer import ParallelTokenTransformer
 from worldmodel.models.token_transformer import TokenTransformer
 from worldmodel.data.corruption import CorruptionPool
 
@@ -41,14 +42,16 @@ def loss_fn(model: nn.Module, tokens: torch.Tensor, actions: torch.Tensor) -> tu
 
 
 def next_frame_logits(model: nn.Module, tokens: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-    """Teacher-forced logits (B, L, 8, 8, K) for frames 1..L of a (B, L+1) window, for either model.
+    """Teacher-forced logits (B, L, 8, 8, K) for frames 1..L of a (B, L+1) window, for any token model.
 
     The GRU reads frames 0..L-1 and predicts each next frame whole. The transformer predicts in
     raster order, so it also reads frame L (its earlier cells are context for its later cells) and
-    takes the whole window.
+    takes the whole window. The parallel transformer reads the same frames as the GRU, but has no hidden state.
     """
     if isinstance(model, TokenTransformer):
         return model(tokens, actions)
+    if isinstance(model, ParallelTokenTransformer):
+        return model(tokens[:, :-1], actions)
     return model(tokens[:, :-1], actions)[0]
 
 
@@ -215,6 +218,7 @@ def masked_corruption_loss(
     m: torch.Tensor,
     actions: torch.Tensor,
     corrupt_inputs: bool = True,
+    depth: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Transformer loss with the m most recent context frames corrupted (designed 2026-12-20).
 
@@ -225,6 +229,11 @@ def masked_corruption_loss(
     actions:     (B, F-1) int64
     corrupt_inputs: False = the twin control: the model reads the TRUE tokens everywhere, but the
                  loss skips exactly the same frames. Otherwise the control would train on more targets.
+    depth:       (B, F) int64 rollout-depth labels, or None (D50). Passed to the model, and the loss then counts
+                 exactly the frames with label 0. Every corrupted frame has a label > 0, but some TRUE frames
+                 do too (deep-labelled windows): predicting those would mean reading a frame labelled
+                 "generated" while it is being predicted, which never happens in a rollout.
+                 Inputs are still replaced according to m alone.
     returns: (loss, logits)
              logits: (B, F-1, 8, 8, K) from ONE model call; logits[:, t] scores frame t+1
              loss:   mean cross-entropy against the TRUE tokens, over all cells of all frames that
@@ -247,10 +256,16 @@ def masked_corruption_loss(
     else:
         frames = tokens
 
-    logits = model(frames, actions)
+    if depth is not None:
+        logits = model(frames, actions, depth=depth)
+    else:
+        logits = model(frames, actions)
 
     # The frames that were corrupt do not get included in our loss
     loss_mask = ~corrupt_mask[:, 1:]
+
+    if depth is not None:
+        loss_mask &= (depth[:, 1:] == 0)
 
     cell_losses = nn.functional.cross_entropy(logits[loss_mask].reshape(-1, model.num_codes), tokens[:, 1:][loss_mask].reshape(-1), reduction="none")
     loss = cell_losses.mean()
@@ -279,8 +294,8 @@ def pool_train_step(
     if pool.phase != phase_pos:
         pool.load(phase_pos, model)
 
-    tokens, replacement, m, actions = pool.batch(batch_rows)
-    loss, _ = masked_corruption_loss(model, tokens, replacement, m, actions, corrupt_inputs)
+    tokens, replacement, m, actions, depth = pool.batch(batch_rows)
+    loss, _ = masked_corruption_loss(model, tokens, replacement, m, actions, corrupt_inputs, depth)
 
     loss.backward()
     optimizer.step()

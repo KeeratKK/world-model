@@ -33,7 +33,7 @@ class FakePool:
         assert 0 <= rows.start < rows.stop <= SPP * BS, f"rows {rows} outside the phase"
         self.rows.append((self.phase, rows.start, rows.stop))
         t = self.tokens[self.phase][rows]
-        return t, (t + 1) % K, self.m[self.phase][rows], self.actions[self.phase][rows]
+        return t, (t + 1) % K, self.m[self.phase][rows], self.actions[self.phase][rows], None
 
 
 def make(dropout=0.0, seed=0):
@@ -66,7 +66,7 @@ def test_one_plain_gradient_step_on_masked_corruption_loss(corrupt_inputs):
     ref_pool.phase = 0
     for step in (1, 2):  # two steps: gradients must not pile up
         loss = pool_train_step(model, opt, pool, step, corrupt_inputs=corrupt_inputs)
-        t, r, m, a = ref_pool.batch(slice((step - 1) * BS, step * BS))
+        t, r, m, a, _ = ref_pool.batch(slice((step - 1) * BS, step * BS))
         ref_loss, _ = masked_corruption_loss(ref, t, r, m, a, corrupt_inputs)
         ref_opt.zero_grad()
         ref_loss.backward()

@@ -47,6 +47,7 @@ from worldmodel.env.physics import NUM_ACTIONS
 GRID = 8
 CELLS = GRID * GRID  # 64
 TOKENS_PER_FRAME = CELLS + 1  # 64 cells + 1 action
+MAX_DEPTH = 5  # rollout-depth labels: 0 = true frame, 1..4 generated steps deep, 5 = five or more (D50)
 
 class LayerCache:
     """The keys and values one attention layer has computed so far in this frame.
@@ -96,7 +97,7 @@ class LayerCache:
         return self.k, self.v
 
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal self-attention: (B, S, d) -> (B, S, d). Output i sees inputs 0..i only.
+    """Multi-head causal self-attention: (B, S, d) -> (B, S, d). Output i sees inputs 0..i only unless attn_mask is given"
 
     Args: d_model, n_heads (d_model % n_heads == 0, else ValueError), dropout (applied to the
     attention weights and to the output projection, only in training mode).
@@ -118,7 +119,10 @@ class CausalSelfAttention(nn.Module):
         self.qkv = nn.Linear(d_model, 3 * d_model)
         self.out_proj = nn.Linear(d_model, d_model)
 
-    def forward(self, x: torch.Tensor, cache: LayerCache | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache: LayerCache | None = None, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+
+        if cache is not None and attn_mask is not None:
+            raise ValueError("Dont need both kv-cache and attention mask")
 
         B, S, _ = x.shape
 
@@ -128,14 +132,15 @@ class CausalSelfAttention(nn.Module):
         q = q.reshape(B, S, self.n_heads, self.d_head).permute(0, 2, 1, 3)
         k = k.reshape(B, S, self.n_heads, self.d_head).permute(0, 2, 1, 3)
         v = v.reshape(B, S, self.n_heads, self.d_head).permute(0, 2, 1, 3)
-
+        
         if cache is None:
-            is_causal = True
+            is_causal = attn_mask is None
         else:
-            is_causal = cache.k is None
+            is_causal = cache.k is None and attn_mask is None
             k, v = cache.append(k, v)
 
-        attention = nn.functional.scaled_dot_product_attention(q, k, v, is_causal=is_causal, dropout_p=self.dropout if self.training else 0.0)
+        attention = nn.functional.scaled_dot_product_attention(q, k, v, 
+            attn_mask=attn_mask, is_causal=is_causal, dropout_p=self.dropout if self.training else 0.0)
 
         # Brings shape to (B, S, n_head, d_head)
         attention = attention.permute(0, 2, 1, 3)
@@ -175,28 +180,35 @@ class Block(nn.Module):
             nn.Dropout(dropout)
         )
 
-    def forward(self, x: torch.Tensor, cache: LayerCache | None = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cache: LayerCache | None = None, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
 
-        x = x + self.attention(self.ln1(x), cache=cache)
+        x = x + self.attention(self.ln1(x), cache=cache, attn_mask=attn_mask)
         x = x + self.mlp(self.ln2(x))
         
         return x
 
 
-class TokenTransformer(nn.Module):
-    """Causal transformer over [frame cells, action] sequences, predicting frame tokens in raster order.
+class TokenTransformerBase(nn.Module):
+    """Embeddings, blocks and output head shared by the raster model (TokenTransformer, below) and the
+    parallel model (parallel_transformer.py). They differ in the attention mask, in what forward reads and
+    in what each output predicts, so each has its own forward.
 
     Args:
         codebook:   (K, D) frozen tokenizer codebook (`load_codebook`). In "learned" mode only K is used.
         d_model, n_layers, n_heads, dropout: the usual. Matched to the GRU (5.8M): 256, 7, 4.
-        max_frames: F, the most frames a window may have (context + the predicted frame). Sizes
-                    time_emb. forward raises ValueError for more frames than this.
+        max_frames: the most frames forward may read, else ValueError. Sizes time_emb. The raster model reads
+                    the frame it predicts too (8 context + 1 = 9); the parallel model reads only context (8).
         input_mode: how a frame token becomes a d_model vector:
                     "codebook": the frozen codebook row (a BUFFER `self.input_table`, a copy of
                                 `codebook`) through a trainable Linear(D, d_model). Same input
                                 information as the GRU (D31).
                     "learned":  a fresh nn.Embedding(K, d_model) (IRIS's choice; the ablation).
                     Anything else: ValueError.
+        depth_labels: True adds `self.depth_emb` = nn.Embedding(MAX_DEPTH + 1, d_model): how many
+                    generated steps deep each frame is (D50). Added to the 64 CELLS of a frame, not to
+                    its action token (actions are always given, never generated).
+                    Must be exactly ZERO after construction, so a fine-tuned model starts out identical to
+                    the checkpoint it came from. False: no such parameter exists (old checkpoints).
     """
 
     def _init_weights(self, module: torch.nn.Module):
@@ -216,8 +228,13 @@ class TokenTransformer(nn.Module):
         max_frames: int = 9,
         input_mode: str = "codebook",
         num_actions: int = NUM_ACTIONS,
+        depth_labels: bool = False,
     ):
         super().__init__()
+
+        self.depth_labels = depth_labels
+        if depth_labels:
+            self.depth_emb = nn.Embedding(MAX_DEPTH + 1, d_model)
 
         K, D = codebook.shape
 
@@ -257,8 +274,13 @@ class TokenTransformer(nn.Module):
         self.head = nn.Linear(d_model, K)
 
         self.apply(self._init_weights)
+        
+        if depth_labels:
+            nn.init.zeros_(self.depth_emb.weight)
 
-    def _embed_sequence(self, frames: torch.Tensor, actions: torch.Tensor, append_last_frame: bool) -> torch.Tensor:
+    def _embed_sequence(
+        self, frames: torch.Tensor, actions: torch.Tensor, append_last_frame: bool, depth: torch.Tensor | None = None
+    ) -> torch.Tensor:
 
         B, F, H, W = frames.shape
         L = actions.shape[1] # num of actions/transitions
@@ -270,6 +292,13 @@ class TokenTransformer(nn.Module):
             frame_emb = self.input_proj(frame_emb)
         else:
             frame_emb = self.input_table(flat_tokens)
+
+        if self.depth_labels:
+
+            if depth is None:
+                depth = torch.zeros((B, F), dtype=torch.long, device=frames.device)
+
+            frame_emb = frame_emb + self.depth_emb(depth)[:, :, None, :]
 
         action_emb = self.action_emb(actions)
 
@@ -296,15 +325,25 @@ class TokenTransformer(nn.Module):
 
         return z
 
-    def forward(self, tokens: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
 
+class TokenTransformer(TokenTransformerBase):
+    """Causal transformer over [frame cells, action] sequences, predicting frame tokens in raster order
+    (module docstring). Arguments: TokenTransformerBase."""
+
+    def forward(self, tokens: torch.Tensor, actions: torch.Tensor, depth: torch.Tensor | None = None) -> torch.Tensor:
+        """depth: (B, F) int64 labels in 0..MAX_DEPTH, one per frame, or None = every frame is true (label 0,
+        whose embedding still counts). ValueError if labels are given to a model without depth_labels."""
+
+        if depth is not None and not self.depth_labels:
+            raise ValueError("Depth given but model was expecting no depth_labels")
+            
         B, F, H, W = tokens.shape
         L = F - 1 # num of actions/transitions
 
         if F > self.max_frames:
             raise ValueError(f"Received {F} frames, but max_frames is {self.max_frames}")
 
-        z = self._embed_sequence(tokens, actions, append_last_frame=True)
+        z = self._embed_sequence(tokens, actions, append_last_frame=True, depth=depth)
 
         # Pass the regularized embeddings through transformer
         for layer in self.blocks:

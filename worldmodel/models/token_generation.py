@@ -21,6 +21,16 @@ Two existing methods need an optional argument, in token_transformer.py:
 
 With cache=None both must behave exactly as before (training never uses a cache).
 
+Depth labels (D50, models with model.depth_labels only). Generation has to label its frames the
+way training did:
+
+    context frames:       0 if true, min(j, MAX_DEPTH) if it is the j-th frame this rollout generated
+    the predicted frame:  always 0, in every `step` (in training the frame being predicted is label 0)
+
+imagine_transformer knows which frames it made, so it builds the labels itself; prefill and generate_frame
+take them as `depth` (B, C), None = all true. A model without depth_labels generates exactly as before.
+Spec: tests/test_depth_labels.py.
+
 Everything here expects model.eval(); the caller sets it (dropout would corrupt the cache).
 """
 
@@ -28,11 +38,11 @@ from __future__ import annotations
 
 import torch
 
-from worldmodel.models.token_transformer import LayerCache, TokenTransformer
+from worldmodel.models.token_transformer import LayerCache, MAX_DEPTH, TokenTransformer
 
 
 def prefill(
-    model: TokenTransformer, frames: torch.Tensor, actions: torch.Tensor
+    model: TokenTransformer, frames: torch.Tensor, actions: torch.Tensor, depth: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, list[LayerCache]]:
     """Read the context once.
 
@@ -46,7 +56,7 @@ def prefill(
     if C > model.max_frames - 1:
         raise ValueError(f"Context window C of {C} is greater than {model.max_frames - 1}")
 
-    z = model._embed_sequence(frames, actions, append_last_frame=False)
+    z = model._embed_sequence(frames, actions, append_last_frame=False, depth=depth)
 
     caches = [LayerCache((H * W + 1)*C + H * W - 1) for _ in model.blocks]
     for block, cache in zip(model.blocks, caches):
@@ -80,6 +90,10 @@ def step(
     time_idx = torch.tensor(frame, device=token.device)
 
     z = (frame_emb + model.cell_emb(cell_idx) + model.time_emb(time_idx))[:, None, :]
+
+    if model.depth_labels:
+        z = z + model.depth_emb(torch.tensor(0, device=token.device))
+
     z = model.dropout_layer(z)
 
     for block, cache in zip(model.blocks, caches):
@@ -135,11 +149,12 @@ def generate_frame(
     temperature: float = 0.0,
     generator: torch.Generator | None = None,
     top_p: float = 1.0,
+    depth: torch.Tensor | None = None
 ) -> torch.Tensor:
     """The next frame, (B, 8, 8) int64: one prefill, then 63 steps. Arguments as in prefill."""
 
     B, C, H, W = frames.shape
-    cell_zero, caches = prefill(model, frames, actions)
+    cell_zero, caches = prefill(model, frames, actions, depth=depth)
 
     next_frame_tokens = [sample_token(cell_zero, temperature, generator, top_p)]
     prev_token = next_frame_tokens[0]
@@ -176,11 +191,13 @@ def imagine_transformer(
     together with the actions taken in exactly those frames.
     """
 
-    _, C, _, _ = context.shape
+    B, C, _, _ = context.shape
     _, size = actions.shape
 
     H = size - C + 1
     generated = []
+
+    depth = torch.zeros((B, C), dtype=torch.long, device=context.device)
 
     for h in range(H):
         window_size = min(C + h, model.max_frames - 1)
@@ -188,10 +205,15 @@ def imagine_transformer(
         frames = context[:, -window_size:]
         frame_actions = actions[:, C - window_size + h : C + h]
 
-        next_frame = generate_frame(model, frames, frame_actions, temperature, generator, top_p)
+        frame_depth = depth[:, -window_size:]
+
+        next_frame = generate_frame(model, frames, frame_actions, temperature, generator, top_p, depth=frame_depth)
         generated.append(next_frame)
 
         context = torch.cat([context, next_frame[:, None, :, :]], dim=1)
+
+        next_depth = min(h + 1, MAX_DEPTH)
+        depth = torch.cat([depth, torch.full((B, 1), next_depth, dtype=torch.long, device=context.device)], dim=1)
 
     imagined_frames = torch.stack(generated, dim=1)
     

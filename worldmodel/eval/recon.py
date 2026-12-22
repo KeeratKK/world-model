@@ -60,9 +60,6 @@ def object_positions(img: torch.Tensor) -> torch.Tensor:
     CENTRE, (x, y) = (c + 0.5, r + 0.5) (see `render`; the arena is 64 units for 64 px). So a mask's
     centroid in state units is its mean column + 0.5 and its mean row + 0.5. (object_metrics could
     skip this: it compares two centroids, so the offset cancels.)
-
-    Hint: object_metrics already computes centroids. Here you need a NaN instead of a clamp for
-    empty masks, and the result as one stacked tensor.
     """
 
     _, _, H, W = img.shape

@@ -187,11 +187,6 @@ def horizon_summary(
     where each S is {"mean": [...], "median": [...], "missing": [...], "diverged": [...]}, each a
     plain list of H+1 floats (entry k = over that subset's windows at step k: mean and median of
     the capped errors, fraction missing, fraction diverged by k), or None for an empty subset.
-
-    Hints:
-    - Compute the (M, H+1) error and missing arrays once per body, then summarise per subset.
-    - The divergence needs no Python loop over windows: one loop over k with a running count of
-      consecutive steps above threshold (reset to 0 where the error drops back) is enough.
     """
 
     M, H_plus_one, _ = pred.shape

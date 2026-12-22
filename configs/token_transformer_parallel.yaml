@@ -1,0 +1,25 @@
+# Step 6: parallel transformer (D54). Predicts all 64 cells of the next frame at once, from the past only.
+# Everything else matches configs/token_transformer.yaml (same seed, windows, size, LR schedule, 20k steps), so
+# at 20k steps the comparison is runs/token_transformer. The control (7.33 / 6.00) had 40k steps in total.
+# Loss is comparable with the GRU's (~0.275 with 8 frames of context), not with the raster model's (0.143).
+data: data/v2
+tokens: data/v2_tokens
+name: token_transformer_parallel
+model: parallel
+input_mode: codebook
+d_model: 256
+n_layers: 7
+n_heads: 4
+dropout: 0.1
+max_frames: 8  # context frames only: the predicted frame is never an input
+window: 8
+warmup: 7
+batch_size: 32
+lr: 3e-4
+warmup_steps: 1000
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
+eval_chunk: 50
+rollout_eval: true  # only reported; the checkpoint is still selected by val loss, like the raster run
+rollout_every_nth: 3  # 500 of the 1500 val windows

@@ -99,8 +99,9 @@ def test_pool_batches_follow_the_plan_and_the_control_gets_the_same_windows():
         control.load(phase, model)
         assert pool.phase == phase
         rows = slice(5, 10)
-        t, r, m, a = pool.batch(rows)
-        ct, _, cm, ca = control.batch(rows)
+        t, r, m, a, depth = pool.batch(rows)
+        ct, _, cm, ca, _ = control.batch(rows)
+        assert depth is None, "no labels without depth_mix"
         assert torch.equal(t, ct) and torch.equal(m, cm) and torch.equal(a, ca)
         for i in range(5):
             j = phase * 20 + 5 + i
@@ -122,3 +123,108 @@ def test_ball_loss_rates():
     pred[3, 5, 4:6] = np.nan  # lost at the last step: no chance to recover, so not counted there
     assert ball_loss_rates(pred) == {"vanish": 0.75, "recover": 0.5}
     assert ball_loss_rates(pred[:1])["vanish"] == 0 and np.isnan(ball_loss_rates(pred[:1])["recover"])
+
+
+# ---- depth mix (D50) ----------------------------------------------------------------------------
+
+
+def test_depth_mix_keeps_the_windows_and_converts_the_agreed_shares():
+    n = 200000
+    old, p = c.make_plan(2000, 200, n, 0), c.make_plan(2000, 200, n, 0, depth_mix=True)
+    for k in ("episode", "start", "kind"):
+        assert np.array_equal(old[k], p[k]), "same windows and kinds as the earlier runs"
+    changed = p["m"] != old["m"]
+    assert np.array_equal(changed, p["m"] > c.MAX_M) and (p["kind"][changed] == c.GENERATED).all()
+    assert (p["start"] >= p["m"])[changed].all(), "8 true frames must exist before the generated ones"
+    assert changed.mean() == pytest.approx(0.08, abs=0.005)
+    deep = c.deep_labelled(p)
+    assert (p["kind"][deep] == c.DELETED).all() and deep.mean() == pytest.approx(0.0375, abs=0.003)
+    assert set(p["label_step"][deep]) == set(range(6, 13))
+    assert np.array_equal(p["label_step"][~deep], p["m"][~deep] + 1)
+
+
+def test_depth_labels():
+    step = np.array([1, 2, 4, 6, 8, 9, 12, 13])
+    want = [[0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 0, 1, 2, 3, 0],
+            [0, 0, 0, 1, 2, 3, 4, 5, 0],
+            [0, 1, 2, 3, 4, 5, 5, 5, 0],
+            [1, 2, 3, 4, 5, 5, 5, 5, 0],
+            [4, 5, 5, 5, 5, 5, 5, 5, 0],
+            [5, 5, 5, 5, 5, 5, 5, 5, 0]]
+    assert c.depth_labels(step).tolist() == want
+    assert c.depth_labels(torch.from_numpy(step)).tolist() == want
+
+
+def test_every_corrupted_frame_is_labelled_and_only_deep_windows_label_true_frames():
+    p = c.make_plan(300, 200, 30000, 0, depth_mix=True)
+    labelled = c.depth_labels(p["label_step"])[:, :8] > 0
+    corrupted = np.arange(8)[None] >= 8 - p["m"][:, None]
+    assert labelled[corrupted].all()
+    assert np.array_equal((labelled & ~corrupted).any(1) & ~c.deep_labelled(p), np.zeros(30000, bool))
+
+
+def test_depth_5_labels_mostly_sit_on_really_generated_frames():
+    """D50: "depth 5" must keep meaning "far off". In deep-labelled windows the agent is exactly right
+    whatever the label says, so those windows may hold at most 1/3 of all depth-5 labels."""
+    p = c.make_plan(2000, 200, 200000, 0, depth_mix=True)
+    fives = (c.depth_labels(p["label_step"]) == 5).sum(1)
+    assert 0.25 < fives[c.deep_labelled(p)].sum() / fives.sum() <= 1 / 3
+
+
+class FakeModel:
+    training = False
+
+
+def test_deep_windows_are_generated_from_the_8_true_frames_before_them(monkeypatch):
+    E, T = 3, 40
+    tokens = (100 * np.arange(E)[:, None] + np.arange(T + 1))[:, :, None, None] * np.ones((8, 8), int)  # episode, time
+    actions = 100 * np.arange(E)[:, None] + np.arange(T)
+    seen = []
+
+    def fake_imagine(model, context, acts):
+        seen.append((context[:, :, 0, 0], acts))
+        H = acts.shape[1] - context.shape[1] + 1
+        return 1000 + context[:, -1:] + torch.arange(1, H + 1)[None, :, None, None]  # 1000 + the frame's true code
+
+    monkeypatch.setattr(c, "imagine_transformer", fake_imagine)
+    plan = {"episode": np.array([1, 2, 0]), "start": np.array([7, 20, 6]), "kind": np.full(3, c.GENERATED),
+            "m": np.array([7, 6, 2])}
+    plan["label_step"] = plan["m"] + 1
+    out = c.build_replacements(plan, tokens, actions, None, FakeModel(), None, None, "cpu")
+    true, _ = c.gather_windows(tokens, actions, plan["episode"], plan["start"])
+    assert out.shape == (3, 7, 8, 8)
+    for i, m in enumerate(plan["m"]):
+        assert np.array_equal(out[i, : 7 - m], true[i, 1 : 8 - m])
+        assert np.array_equal(out[i, 7 - m :], 1000 + true[i, 8 - m : 8])
+    by_len = {len(a[0]): (x[0].tolist(), a[0].tolist()) for x, a in seen}  # length of the action sequence
+    assert by_len[14] == (list(range(100, 108)), list(range(100, 114)))  # m=7, start 7: frames 0..7
+    assert by_len[13] == (list(range(214, 222)), list(range(214, 227)))  # m=6, start 20: frames 14..21
+    with pytest.raises(ValueError):
+        c.deep_context(tokens, actions, plan["episode"], plan["start"], 7)  # one window starts at 6
+
+
+def test_pool_with_depth_mix_returns_labels_and_seven_slots():
+    rng = np.random.default_rng(0)
+    tokens, actions = torch.from_numpy(rng.integers(0, 16, (6, 21, 8, 8))), torch.from_numpy(rng.integers(0, 5, (6, 20)))
+    pool = c.CorruptionPool(tokens, actions, 8, 5, 2, 0, lambda ph, plan, m: np.full((len(plan["m"]), 7, 8, 8), 9),
+                            depth_mix=True)
+    pool.load(1, torch.nn.Linear(1, 1))
+    t, r, _, _, depth = pool.batch(slice(5, 10))
+    assert np.array_equal(depth.numpy(), c.depth_labels(pool.plan["label_step"][25:30]))
+    assert (r[:, 1:8] == 9).all() and torch.equal(r[:, [0, 8]], t[:, [0, 8]])
+
+
+def test_ball_recovery_buckets():
+    from worldmodel.eval.token_rollout import ball_recovery_buckets
+
+    pred = np.zeros((7, 51, 8))
+    pred[1, 7:9, 4:6] = np.nan  # lost at 7, back at 9
+    pred[2, 8:, 4:6] = np.nan  # lost at 8 for good
+    pred[3, 12:22, 4:6] = np.nan  # lost at 12, back at 22 = within 10
+    pred[4, 13:24, 4:6] = np.nan  # lost at 13, back at 24: one step too late
+    pred[5, 41:43, 4:6] = np.nan  # after step 40: not counted
+    pred[6, 0, 4:6] = np.nan  # step 0 is the last context frame, not a loss
+    assert ball_recovery_buckets(pred) == {"lost_1_7": 1, "back_1_7": 1, "lost_8_12": 2, "back_8_12": 1,
+                                           "lost_13_40": 1, "back_13_40": 0}
