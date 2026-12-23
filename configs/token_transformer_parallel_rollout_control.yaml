@@ -1,0 +1,29 @@
+# Twin control of token_transformer_parallel_rollout.yaml: same windows, m and LR schedule, true inputs.
+data: data/v2
+tokens: data/v2_tokens
+name: token_transformer_parallel_rollout_control
+init_from: runs/token_transformer_parallel/model_best.pt
+model: parallel
+input_mode: codebook
+d_model: 256
+n_layers: 7
+n_heads: 4
+dropout: 0.1
+max_frames: 8
+window: 8  # teacher-forced val windows; training windows span max_frames + rollout_depth = 16 transitions
+warmup: 7
+rollout_depth: 8  # largest m
+rollout_p_clean: 0.5  # m = 0
+rollout_p_full: 0.25  # m = 8; the other 25% are uniform over 1..7
+rollout_depth_control: true
+noise_seed: 1
+batch_size: 32
+lr: 1e-4
+warmup_steps: 500
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
+eval_chunk: 50
+rollout_eval: true
+rollout_every_nth: 3
+select_by: rollout  # ball median at k=25, as for the GRU's corruption runs (D40)

@@ -1,5 +1,6 @@
 """Steps 5-6: train a token dynamics model, `model: gru` (TokenGRU), `model: transformer`
-(TokenTransformer, raster order) or `model: parallel` (ParallelTokenTransformer, teacher forcing only). GRU: teacher forcing, argmax feedback (feedback_steps > 0) or self-corruption
+(TokenTransformer, raster order) or `model: parallel` (ParallelTokenTransformer: teacher forcing, or windows
+ending in its own generated frames with rollout_depth > 0). GRU: teacher forcing, argmax feedback (feedback_steps > 0) or self-corruption
 (corrupt_max_rate > 0). Transformer: teacher forcing, or corrupted context from a precomputed pool
 (corruption: pool | control, design in worldmodel/data/corruption.py).
 
@@ -49,6 +50,7 @@ from worldmodel.models.token_dynamics import TokenGRU
 from worldmodel.models.token_transformer import TokenTransformer
 from worldmodel.training.csv_logger import CSVLogger
 from worldmodel.training.device import pick_device, seed_everything
+from worldmodel.training.rollout_corruption import rollout_train_step, sample_num_generated
 from worldmodel.training.token_losses import loss_fn, masked_corruption_loss, pool_train_step, train_step
 
 
@@ -111,6 +113,11 @@ class TokenTrainConfig:
     resume_warmup: int = 200  # LR ramp after a resume, because Adam's moments start empty
     stop_step: int = 0  # stop here, but keep the LR schedule and pool plan of `steps` (0 = run to the end)
     corrupt_eval_windows: int = 1000  # val and train windows for the ff_* columns
+    # ---- step 6: training windows ending in the parallel model's own rollout (rollout_corruption.py) ----
+    rollout_depth: int = 0  # largest number m of generated frames in a window; 0 = off
+    rollout_p_clean: float = 0.5  # share of windows with m = 0
+    rollout_p_full: float = 0.25  # share with m = rollout_depth; the rest is uniform in between
+    rollout_depth_control: bool = False  # the twin: same windows and m, true inputs
     depth_labels: bool = False  # rollout-depth label per context frame + the depth mix of windows (D50)
 
 
@@ -258,6 +265,11 @@ def check_transformer_config(cfg: TokenTrainConfig) -> None:
         raise ValueError("corruption: the pool's windows have 9 frames, so window=8 and max_frames=9")
     if cfg.depth_labels and cfg.corruption != "pool":
         raise ValueError("depth_labels needs corruption=pool: without generated frames every label is 0")
+    if cfg.rollout_depth and cfg.model != "parallel":
+        raise ValueError("rollout_depth needs model=parallel")
+    if cfg.rollout_depth and not (2 <= cfg.rollout_depth <= cfg.max_frames and cfg.window == cfg.max_frames
+                                  and cfg.rollout_p_clean + cfg.rollout_p_full <= 1 and not cfg.train_window):
+        raise ValueError("rollout_depth: needs 2 <= rollout_depth <= max_frames = window, p_clean + p_full <= 1, no train_window")
     if cfg.model not in ("transformer", "parallel"):
         return
     if cfg.feedback_steps > 0 or cfg.corrupt_max_rate > 0:
@@ -269,6 +281,8 @@ def check_transformer_config(cfg: TokenTrainConfig) -> None:
 
 
 ROLLOUT_KEYS = {  # metrics.csv column -> (body, statistic, step k)
+    "roll_ball_med1": ("ball", "median", 1),
+    "roll_agent_med1": ("agent", "median", 1),
     "roll_ball_med25": ("ball", "median", 25),
     "roll_agent_med25": ("agent", "median", 25),
     "roll_ball_med50": ("ball", "median", 50),
@@ -523,6 +537,10 @@ def main():
 
         if pool is not None:
             loss = pool_train_step(model, optimizer, pool, step, corrupt_inputs=cfg.corruption == "pool")
+        elif cfg.rollout_depth > 0:
+            token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.max_frames + cfg.rollout_depth, cfg.batch_size, data_generator)
+            m = sample_num_generated(cfg.batch_size, cfg.rollout_depth, cfg.rollout_p_clean, cfg.rollout_p_full, noise_generator)
+            loss = rollout_train_step(model, optimizer, token_batch, action_batch, m.to(device), not cfg.rollout_depth_control)
         elif cfg.feedback_steps > 0:
             token_batch, action_batch = sample_windows(train_tokens, train_actions, cfg.burn_in + cfg.feedback_steps, cfg.batch_size, data_generator)
             loss = train_step(model, optimizer, token_batch, action_batch, cfg.burn_in, p, noise_generator)
@@ -576,7 +594,7 @@ def main():
                 print("             final frame | " + " | ".join(f"{k} {v:.3f}" for k, v in corrupt_metrics.items()), flush=True)
             if rollout_metrics:
                 r = rollout_metrics
-                print(f"             rollout | ball med k25 {r['roll_ball_med25']:.2f} k50 {r['roll_ball_med50']:.2f} | "
+                print(f"             rollout | k1 agent {r['roll_agent_med1']:.3f} ball {r['roll_ball_med1']:.3f} | ball med k25 {r['roll_ball_med25']:.2f} k50 {r['roll_ball_med50']:.2f} | "
                       f"agent med k25 {r['roll_agent_med25']:.2f} k50 {r['roll_agent_med50']:.2f} | "
                       f"div50 ball {r['roll_ball_div50']:.3f} agent {r['roll_agent_div50']:.3f} | "
                       f"ball missing k50 {r['roll_ball_miss50']:.3f} "

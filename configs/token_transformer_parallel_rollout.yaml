@@ -1,0 +1,33 @@
+# Step 6: the parallel transformer fine-tuned on windows that end in its own generated frames
+# (worldmodel/training/rollout_corruption.py). Twin: token_transformer_parallel_rollout_control.yaml.
+# Checks fixed before the run, against the twin on the full val eval:
+#   1. agent and ball medians at k=25 lower   2. ball missing at k=50 lower
+#   3. k=1 at most ~0.02 px worse             4. no new lag in scripts/drift_anatomy.py
+data: data/v2
+tokens: data/v2_tokens
+name: token_transformer_parallel_rollout
+init_from: runs/token_transformer_parallel/model_best.pt
+model: parallel
+input_mode: codebook
+d_model: 256
+n_layers: 7
+n_heads: 4
+dropout: 0.1
+max_frames: 8
+window: 8  # teacher-forced val windows; training windows span max_frames + rollout_depth = 16 transitions
+warmup: 7
+rollout_depth: 8  # largest m
+rollout_p_clean: 0.5  # m = 0
+rollout_p_full: 0.25  # m = 8; the other 25% are uniform over 1..7
+rollout_depth_control: false
+noise_seed: 1
+batch_size: 32
+lr: 1e-4
+warmup_steps: 500
+weight_decay: 1e-4
+steps: 20000
+eval_every: 1000
+eval_chunk: 50
+rollout_eval: true
+rollout_every_nth: 3
+select_by: rollout  # ball median at k=25, as for the GRU's corruption runs (D40)
