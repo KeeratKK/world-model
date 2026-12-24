@@ -14,7 +14,8 @@ at every step.
 key presses, with no simulator running. I picked this game because it went well; its failures are
 [further down](#progress).*
 
-> **Status:** the model is trained and playable. Next up: using it to plan by pushing the ball into a goal.
+> **Status:** the model is trained and playable. Next up: planning inside it with Monte Carlo tree search to push the
+> ball into a goal, compared with a model-free PPO agent.
 
 ![Real vs imagined rollout](assets/rollout_contact.gif)
 
@@ -138,7 +139,7 @@ useless. Freezing it also means the GRU and the transformer are compared on exac
 - VQ-VAE tokenizer: ball never lost, 0.12 px position error, all 512 codes used
 - Token GRU + rollout evaluation on val/test/held-out
 - Multi-step training for the token GRU: self-corrupted context (replicated over 2 seeds)
-- Causal transformer: beats the GRU baseline on test (one training seed so far)
+- Causal transformer: beats the GRU baseline on test (two training seeds; the ball's lead at 50 steps is borderline)
 - Playable demo: arrow keys drive the transformer, no simulator
 
 **Rollout results** (test, 1500 windows, median position error in px, agent / ball, *k* steps after the
@@ -153,6 +154,7 @@ burn-in)
 | token GRU + self-corruption | 0.29 / 0.31 | 1.86 / 1.49 | 4.82 / 3.96 | 9.26 / 8.27 |
 | transformer, one token at a time | 0.38 / 0.33 | 3.04 / 2.22 | 7.55 / 6.50 | 12.46 / 13.20 |
 | **transformer, whole frame at once** | **0.24 / 0.24** | **1.51 / 1.00** | **3.85 / 3.05** | **8.29 / 7.78** |
+| same, second training seed | 0.23 / 0.25 | 1.42 / 0.98 | 4.17 / 2.95 | 8.52 / 7.55 |
 | tokenizer floor (perfect tokens) | 0.15 / 0.19 | 0.15 / 0.19 | 0.15 / 0.18 | 0.15 / 0.18 |
 
 Bold = best model that works from pixels only. The state models had a different training budget, so
@@ -165,15 +167,18 @@ length (20k steps one at a time, 40k for the whole-frame model).
 
 ![Transformer minus GRU with 95% intervals](assets/lead_ci.png)
 
-*Is the lead real, or luck in which test episodes were drawn? Transformer minus the self-corrupted
+*Is the lead real, or luck in which test episodes were drawn? Transformer (first seed) minus the self-corrupted
 GRU, with a 95% interval at each step. The agent's lead holds at every step. The ball's lead holds up
 to about step 43; after that the interval includes 0, so the result there is inconclusive.*
 
 **Limits of this result**
-- The intervals cover luck in the test episodes, not luck in training. The transformer has only one
-  training seed.
+- The intervals cover luck in the test episodes, not luck in training, so I retrained the transformer from scratch
+  with a second seed. Up to 25 steps it beats the GRU on both objects at every step I tested (1, 5, 10, 25). At 50
+  steps the agent's lead holds on both seeds, but the ball's is borderline: the interval just excludes 0 for the second
+  seed (-1.73 to -0.04 px) and includes it for the first.
+- The GRU's seeds share one base model, so its training luck is only partly covered.
 - Collisions are still unsolved: in windows with a ball–agent contact, the ball's error at 50 steps is
-  the same for both models (13.2 vs 13.1 px).
+  the same for both models (13.2 vs 13.1 px, first transformer seed).
 - With action timings not seen in training, the transformer's medians stay below the GRU's
   (ball at 25 steps: 3.03 vs 3.66 px for short holds, 2.19 vs 2.67 px for long ones). I haven't computed
   intervals for these.
@@ -236,6 +241,10 @@ but the imagined game keeps behaving like the real one.*
   game), and pushing it often does nothing. In my own games, I started the simulator from 19 moments where I
   touched a cornered ball: with the same keys it came out 19 times in the simulator and 8 times in the
   model. (Many of these moments overlap, so this isn't an exact rate.)
+- **A resting ball is the hard case.** I gave both transformer seeds identical real starts with the ball in a corner, and
+  key presses that get it out in the simulator. If the ball had only just arrived, it came out 89% / 91% of the time
+  (251 starts). If it had been at rest for 8 frames, 21% / 46% (56 starts). The likely cause is rare data: in 2 million
+  training steps, a resting ball is pushed out of a corner only 29 times.
 
 ![Ball stuck in a corner](assets/stuck_corner.gif)
 
@@ -243,8 +252,9 @@ but the imagined game keeps behaving like the real one.*
 ball moves.*
 
 **Next**
-- Find out why the ball sticks
-- Planning in imagination: push the ball into a goal using only the model
+- Fine-tune on more corner and contact situations, and check whether that frees the ball
+- Planning in imagination: push the ball into a goal with Monte Carlo tree search inside the model
+- Compare with PPO, a model-free agent, on success per real environment step
 
 ## Setup
 
