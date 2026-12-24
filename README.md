@@ -6,10 +6,14 @@ It's a scaled-down version of the idea behind IRIS, Genie and GameNGen. The goal
 system I can **play inside** (no simulator running) and **plan inside**, with honest comparisons
 at every step.
 
-> Work in progress: tokenizer and GRU baseline done; transformer next.
+> Work in progress: tokenizer, GRU baseline and transformer done; playable demo next.
 
-<!-- GIF: real vs imagined rollout side by side, e.g. ![Real vs imagined](assets/real_vs_imagined.gif) -->
-*GIF coming soon: real vs imagined rollout*
+![Real vs imagined rollout](assets/rollout_contact.gif)
+
+*Left: the real game. Then the GRU and the transformer, each given 8 real frames and the player's
+actions, imagine the next 50 frames with no simulator. This is a randomly drawn test window with a
+collision, and one where the transformer does well; a typical window and the worst one are
+[below](#progress).*
 
 ## Pipeline
 
@@ -71,6 +75,15 @@ flowchart LR
 - **Burn-in of 8 true frames before rollout:** one frame has no velocity. I measured accuracy on
   changing cells vs frames seen (0.15 → 0.46 → plateau ~0.60 by 6) and picked 8 for margin.
 
+**Dynamics (transformer)**
+- **Predict all 64 cells of the next frame at once:** my first version generated tokens one by one,
+  like a language model, and lost to the GRU in rollouts. Greedy decoding commits to an object's
+  position from its first few cells. Predicting every cell in parallel removed that problem and needs
+  one forward pass per frame instead of 64 (about 4 ms vs 67 ms, before decoding).
+- **Attention is causal by frame, not by token:** a cell sees its whole frame, that frame's action
+  and everything earlier. The target frame is never in the input, so nothing leaks.
+- **Same size as the GRU** (5.7M vs 5.8M parameters), so the comparison is about architecture.
+
 **Metrics**
 - **Position error from decoded frames, against the true state:** puts token models and
   state-based models on the same pixel scale.
@@ -78,6 +91,9 @@ flowchart LR
   Errors are capped at the arena diagonal, a vanished object counts as maximally wrong (so losing
   the ball can't look *better*), and "diverged" means the prediction stopped overlapping the true
   object for 3 steps in a row.
+- **Confidence intervals from a paired bootstrap over whole episodes:** windows from one episode
+  overlap, so resampling them separately would make the intervals too narrow. Scoring both models on
+  the same resampled episodes cancels out how hard each episode is.
 
 ## Progress
 
@@ -87,34 +103,55 @@ flowchart LR
 - VQ-VAE tokenizer: ball never lost, 0.12 px position error, all 512 codes used
 - Token GRU + rollout evaluation on val/test/held-out
 - Multi-step training for the token GRU: self-corrupted context (replicated over 2 seeds)
+- Causal transformer: beats the GRU baseline on test (one training seed so far)
 
-**Rollout results** (val, median position error in px, ball, *k* steps after the burn-in)
+**Rollout results** (test, 1500 windows, median position error in px, agent / ball, *k* steps after the
+burn-in)
 
 | method | k=1 | k=10 | k=25 | k=50 |
 |---|---|---|---|---|
-| object never moves | 1.12 | 7.95 | 12.8 | 17.2 |
-| state GRU (sees true state) | 0.09 | 1.94 | 5.81 | 12.6 |
-| state MLP (sees true state) | 0.03 | 0.34 | 1.70 | 6.88 |
-| token GRU, teacher-forced (pixels only) | 0.33 | 1.76 | 4.31 | 9.31 |
-| **token GRU + self-corruption (pixels only)** | 0.33 | 1.58 | 3.90 | 8.98 |
-| tokenizer floor (perfect tokens) | 0.19 | 0.18 | 0.18 | 0.18 |
+| object never moves | 2.46 / 1.05 | 17.95 / 7.88 | 26.87 / 13.06 | 27.59 / 17.53 |
+| state GRU (sees true state) | 0.17 / 0.08 | 2.20 / 1.86 | 5.99 / 5.77 | 10.96 / 12.08 |
+| state MLP (sees true state) | 0.04 / 0.03 | 0.58 / 0.32 | 2.39 / 1.46 | 6.66 / 6.42 |
+| token GRU, teacher-forced | 0.29 / 0.33 | 1.98 / 1.63 | 5.02 / 4.43 | 9.87 / 8.82 |
+| token GRU + self-corruption | 0.29 / 0.31 | 1.86 / 1.49 | 4.82 / 3.96 | 9.26 / 8.27 |
+| transformer, one token at a time | 0.38 / 0.33 | 3.04 / 2.22 | 7.55 / 6.50 | 12.46 / 13.20 |
+| **transformer, whole frame at once** | **0.24 / 0.24** | **1.51 / 1.00** | **3.85 / 3.05** | **8.29 / 7.78** |
+| tokenizer floor (perfect tokens) | 0.15 / 0.19 | 0.15 / 0.19 | 0.15 / 0.18 | 0.15 / 0.18 |
 
-The token GRU learns real dynamics from pixels alone and lands in the same range as the
-state-based models. (The two GRUs had different training budgets, so this isn't a clean
-"tokens beat states" claim.)
+Bold = best model that works from pixels only. The state models had a different training budget, so
+this isn't a clean "tokens vs states" comparison. The two transformers also differ in training
+length (20k steps one at a time, 40k for the whole-frame model).
 
 ![Horizon curves](assets/horizon.png)
 
-*Median position error vs steps ahead, for the agent (top) and the ball (bottom), on val, test
-and the two held-out sets (log scale).*
+*Median position error vs steps ahead on test (log scale). Grey lines are references.*
 
-![Real vs imagined rollout](assets/rollout_median.gif)
+![Transformer minus GRU with 95% intervals](assets/lead_ci.png)
 
-*A typical test rollout (the window closest to the median error, not hand-picked). Left: the real
-episode. Then each model, given 8 real frames and the same actions, imagines 50 frames with no
-simulator. Diff panels: green = a real object the model missed, magenta = drawn in the wrong place.
-Objects stay sharp (discrete tokens don't blur), and the first ~10 steps are close to exact;
-errors come from wrong positions after bounces and collisions.*
+*Is the lead real, or luck in which test episodes were drawn? Transformer minus the self-corrupted
+GRU, with a 95% interval at each step. The agent's lead holds at every step. The ball's lead holds up
+to about step 43; after that the interval includes 0, so the result there is inconclusive.*
+
+**Limits of this result**
+- The intervals cover luck in the test episodes, not luck in training. The transformer has only one
+  training seed.
+- Collisions are still unsolved: in windows with a ball–agent contact, the ball's error at 50 steps is
+  the same for both models (13.2 vs 13.1 px).
+- With action timings not seen in training, the transformer's medians stay below the GRU's
+  (ball at 25 steps: 3.03 vs 3.66 px for short holds, 2.19 vs 2.67 px for long ones). I haven't computed
+  intervals for these.
+
+![Typical rollout](assets/rollout_median.gif)
+
+*A typical test rollout: the window closest to the transformer's median error, not hand-picked. Diff
+panels: green = a real object the model missed, magenta = drawn in the wrong place. Objects stay
+sharp, because discrete tokens don't blur; errors are mostly wrong positions.*
+
+![Worst rollout](assets/rollout_worst_strip.png)
+
+*The transformer's worst test window: it loses the ball within 5 steps, next to the agent, and
+the ball never comes back. This is rare: the ball is missing in 0.3% of test rollouts at step 50 (GRU: 0.1%).*
 
 **What didn't work (and what I learned)**
 - **Codebook collapse:** the default init made encoder outputs ~16× smaller than the codes, so
@@ -128,7 +165,13 @@ errors come from wrong positions after bounces and collisions.*
   "background", so objects vanished from 84–97% of rollouts. It seems the objective rewards
   blanking out what it can't pin down. A matched control (same everything, teacher-forced)
   recovered fully, which rules out the learning rate. It also showed that more teacher-forced
-  training doesn't improve rollouts, so the drift has to be fixed some other way.
+  training doesn't improve the GRU's rollouts, so its drift has to be fixed some other way.
+- **Generating the transformer's tokens one by one:** it had about half the GRU's loss per token, yet
+  much worse rollouts (6.5 vs 4.0 px on the ball at 25 steps). A better one-step loss doesn't
+  guarantee better rollouts.
+- **Fine-tuning the transformer on its own rollouts:** the ball vanished from 34.5% of val rollouts by
+  step 50. The control, trained on the same windows with true inputs, lost it in 0.1% and
+  had lower position errors, so the control became the main model.
 
 **What worked instead**
 - **Self-corrupted context:** keep teacher forcing (the target is always the true next frame), but
@@ -137,11 +180,11 @@ errors come from wrong positions after bounces and collisions.*
   than 2 steps deep. Against a twin control (same windows, no corruption), it cut the ball's
   error at 25 steps by ~8–10% on val and test, on both seeds, with fewer divergent rollouts and
   the ball vanishing 3–9× less often. The cost is a slightly worse one-step loss. It does **not**
-  fix collisions: long-horizon error in windows with a ball–agent contact is unchanged. That is
-  the target for the transformer.
+  fix collisions: long-horizon error in windows with a ball–agent contact is unchanged.
+- **Parallel prediction plus more plain training for the transformer:** unlike the GRU, it kept
+  improving with another 20k teacher-forced steps (val, ball at 25 steps: 4.0 → 3.2 px).
 
 **Next**
-- Causal transformer over interleaved frame and action tokens
 - Playable demo: arrow keys drive the model, no simulator
 - Planning in imagination: push the ball into a goal using only the model
 
@@ -162,7 +205,7 @@ pytest
 |---|---|
 | `worldmodel/env` | 2D physics environment and renderer |
 | `worldmodel/data` | Data collection, splits, token loading |
-| `worldmodel/models` | VQ-VAE tokenizer, state models, token GRU |
+| `worldmodel/models` | VQ-VAE tokenizer, state models, token GRU, token transformers |
 | `worldmodel/training` | Losses and training steps |
 | `worldmodel/eval` | Horizon metrics, probes, reconstruction and rollout evaluation |
 | `worldmodel/planning` | Planning inside the learned model (planned) |
