@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 376" width="1160" height="376" role="img" aria-label="Real frames are encoded into tokens, a transformer predicts the next frame's tokens from them and the player's action, a decoder turns them into the imagined frame, and the predicted tokens are fed back in.">
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;text-anchor:middle}.t{font-size:17px;font-weight:600;fill:#1f2328}.s{font-size:14px;fill:#59636e}</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#59636e"/></marker><marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#eb6834"/></marker></defs>
+<rect x="1" y="1" width="1158" height="374" rx="14" fill="#fcfcfb" stroke="#d1d9e0"/>
+<rect x="24" y="96" width="112" height="112" rx="4" fill="#14141c" stroke="#1b8f64" stroke-width="3"/>
+<circle cx="55.5" cy="166.0" r="8.8" fill="#3c8cff"/>
+<circle cx="101.0" cy="183.5" r="7.0" fill="#ff9628"/>
+<text x="80.0" y="230" class="t">Real frames</text><text x="80.0" y="250" class="s">8 to get started</text>
+<rect x="176" y="112" width="120" height="80" rx="10" fill="#ffffff" stroke="#2a78d6" stroke-width="2"/>
+<text x="236.0" y="148.0" class="t">Encoder</text>
+<text x="236.0" y="169.0" class="s">VQ-VAE, frozen</text>
+<rect x="336.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="364.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="378.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="420.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="336.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="364.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="378.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="420.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="336.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="364.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="378.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="420.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="336.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="364.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="378.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="420.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="336.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="152.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="364.0" y="152.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="378.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="420.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="336.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="166.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="364.0" y="166.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="378.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="166.0" width="12.5" height="12.5" fill="#ffc48a"/>
+<rect x="420.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="336.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="364.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="378.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="180.0" width="12.5" height="12.5" fill="#ffc48a"/>
+<rect x="420.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="336.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="350.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="364.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="378.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="392.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="406.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="420.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="434.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<text x="392.0" y="230" class="t">Tokens</text><text x="392.0" y="250" class="s">64 per frame</text>
+<rect x="488" y="82" width="176" height="140" rx="10" fill="#fff6f1" stroke="#eb6834" stroke-width="2"/>
+<text x="576.0" y="128.0" class="t">Transformer</text>
+<text x="576.0" y="149.0" class="s">reads the last 8</text>
+<text x="576.0" y="169.0" class="s">frames and actions</text>
+<text x="576.0" y="189.0" class="s">(baseline: a GRU)</text>
+<rect x="704.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="746.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="760.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="788.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="802.0" y="96.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="704.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="746.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="760.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="788.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="802.0" y="110.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="704.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="746.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="760.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="788.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="802.0" y="124.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="704.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="746.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="760.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="788.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="802.0" y="138.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="704.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="152.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="746.0" y="152.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="760.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="788.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="802.0" y="152.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="704.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="166.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="746.0" y="166.0" width="12.5" height="12.5" fill="#8db9f0"/>
+<rect x="760.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="166.0" width="12.5" height="12.5" fill="#ffc48a"/>
+<rect x="788.0" y="166.0" width="12.5" height="12.5" fill="#ffc48a"/>
+<rect x="802.0" y="166.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="704.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="746.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="760.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="180.0" width="12.5" height="12.5" fill="#ffc48a"/>
+<rect x="788.0" y="180.0" width="12.5" height="12.5" fill="#ffc48a"/>
+<rect x="802.0" y="180.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="704.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="718.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="732.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="746.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="760.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="774.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="788.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<rect x="802.0" y="194.0" width="12.5" height="12.5" fill="#e9edf2"/>
+<text x="760.0" y="230" class="t">Next tokens</text><text x="760.0" y="250" class="s">predicted</text>
+<rect x="856" y="112" width="120" height="80" rx="10" fill="#ffffff" stroke="#2a78d6" stroke-width="2"/>
+<text x="916.0" y="148.0" class="t">Decoder</text>
+<text x="916.0" y="169.0" class="s">VQ-VAE, frozen</text>
+<rect x="1016" y="96" width="112" height="112" rx="4" fill="#14141c" stroke="#eb6834" stroke-width="3"/>
+<circle cx="1054.5" cy="162.5" r="8.8" fill="#3c8cff"/>
+<circle cx="1098.2" cy="178.2" r="7.0" fill="#ff9628"/>
+<text x="1072.0" y="230" class="t">Imagined frame</text><text x="1072.0" y="250" class="s">no simulator</text>
+<path d="M138 152.0H172" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M298 152.0H332" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M450 152.0H484" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M666 152.0H700" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M818 152.0H852" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M978 152.0H1010" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M760 92V44H392V88" fill="none" stroke="#eb6834" stroke-width="2" marker-end="url(#b)" stroke-dasharray="6 5"/>
+<text x="576" y="34" class="s" style="fill:#b3471b">fed back in as the newest frame</text>
+<rect x="488" y="300" width="176" height="56" rx="10" fill="#ffffff" stroke="#59636e" stroke-width="2"/>
+<text x="576.0" y="324.0" class="t">Your key press</text>
+<text x="576.0" y="345.0" class="s">the action</text>
+<path d="M576 298V226" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<rect x="700" y="300" width="140" height="56" rx="10" fill="#ffffff" stroke="#59636e" stroke-width="2"/>
+<text x="770.0" y="324.0" class="t">Play it</text>
+<text x="770.0" y="345.0" class="s">with the arrow keys</text>
+<rect x="854" y="300" width="144" height="56" rx="10" fill="#ffffff" stroke="#59636e" stroke-width="2"/>
+<text x="926.0" y="324.0" class="t">Score it</text>
+<text x="926.0" y="345.0" class="s">vs the true state</text>
+<rect x="1008" y="300" width="140" height="56" rx="10" fill="#ffffff" stroke="#59636e" stroke-width="2"/>
+<text x="1078.0" y="324.0" class="t">Plan with it</text>
+<text x="1078.0" y="345.0" class="s">coming next</text>
+<path d="M1072 256V278H770V296" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M926 278V296" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M1072 278V296" fill="none" stroke="#59636e" stroke-width="2" marker-end="url(#a)"/>
+</svg>

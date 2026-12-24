@@ -6,7 +6,15 @@ It's a scaled-down version of the idea behind IRIS, Genie and GameNGen. The goal
 system I can **play inside** (no simulator running) and **plan inside**, with honest comparisons
 at every step.
 
-> Work in progress: tokenizer, GRU baseline and transformer done; playable demo next.
+<p align="center">
+  <img src="assets/play.gif" alt="Playing the game inside the transformer" width="400">
+</p>
+
+*Me playing the game **inside the transformer**. After 8 real frames, every frame is imagined by the model from my
+key presses, with no simulator running. I picked this game because it went well; its failures are
+[further down](#progress).*
+
+> **Status:** the model is trained and playable. Next up: using it to plan by pushing the ball into a goal.
 
 ![Real vs imagined rollout](assets/rollout_contact.gif)
 
@@ -15,29 +23,56 @@ actions, imagine the next 50 frames with no simulator. This is a randomly drawn 
 collision, and one where the transformer does well; a typical window and the worst one are
 [below](#progress).*
 
-## Pipeline
+## Architecture
 
-```mermaid
-flowchart LR
-    env["2D physics env<br/>agent + ball, 5 actions"] --> data["Episodes<br/>frames, actions, true states"]
-    data --> enc["VQ-VAE encoder"]
-    enc --> tok["8x8 grid of tokens<br/>(512-code codebook)"]
-    tok --> dyn["Dynamics model<br/>GRU baseline / causal transformer"]
-    act["actions"] --> dyn
-    dyn -->|"next-frame tokens<br/>(fed back in)"| dyn
-    dyn --> dec["VQ-VAE decoder"]
-    dec --> out["Imagined frames"]
-    out --> eval["Evaluation<br/>object positions vs true state"]
-    out --> demo["Playable demo"]
-    out --> plan["Planning in imagination"]
-```
+![Architecture: frames become tokens, the transformer predicts the next tokens, the decoder turns them into the imagined frame](assets/architecture.svg)
 
-1. **Environment:** a custom game: an agent disc pushed by thrust, a bouncing ball, gravity,
-   collisions. I built it myself so I'd have the true state for evaluation.
-2. **Tokenizer:** a VQ-VAE compresses each 64×64 frame into 64 discrete tokens, then gets frozen.
-3. **Dynamics:** a model predicts the next frame's tokens from past tokens + actions, and rolls
-   forward on its own predictions.
-4. **Use it:** decode imagined tokens back into frames to play the game or plan inside the model.
+1. **Environment.** A small 2D game: you push a disc around with the arrow keys, and it can hit a bouncing
+   ball. There's gravity, friction and collisions. I built it so I'd have the *true state*: the exact
+   position and speed of both objects at every step. The token models never see it. I only use it
+   afterwards, to measure how far off their predictions are.
+
+2. **Tokenizer (VQ-VAE encoder).** A 64×64 color frame is 12,288 numbers, and most of them are just
+   background. The tokenizer shrinks it to 64 tokens. It splits the frame into an 8×8 grid and describes each
+   square with one entry from a learned "codebook" of 512 patterns, similar to writing a picture with a
+   512-word vocabulary. Predicting the next frame then means picking 64 words instead of thousands of
+   pixel values.
+
+3. **Dynamics model.** This is the part that learns how the game behaves. It gets the tokens of the recent
+   frames plus the action taken in each one, and predicts the 64 tokens of the next frame. In training, its
+   guess is compared with the tokens of the frame that really came next. Nobody gives it the rules: it has
+   to work out gravity, bouncing and what each key does because that's the only way to guess well. I
+   trained two versions, a GRU as the baseline and a transformer as the main model.
+
+4. **Transformer and attention.** The transformer looks at the last 8 frames and their actions together.
+   Attention lets every square of the grid look at every other square, in the current frame and the earlier ones,
+   and decide which ones matter. One frame can't show how fast the ball is moving, but comparing its
+   position across frames can. Squares can also see when the disc and the ball are about to touch. It can only
+   look at the present and the past, never at the frame it's trying to predict.
+
+   *The details:* 7 transformer blocks with 4 attention heads each, and 256 numbers per token (5.7M parameters in
+   total). Each block is attention followed by a small feed-forward network (256 → 1024 → 256, GELU), with
+   layer norm before each part, as in GPT-2. The input is 8 frames × (64 tokens + 1 action) = 520 tokens.
+   Learned embeddings tell the model which square and which frame each token belongs to.
+
+5. **VQ-VAE decoder.** The other half of the tokenizer. It turns 64 tokens back into a 64×64 picture, so we can
+   see what the model predicted.
+
+6. **Imagined frames.** To keep going, the predicted tokens are fed back in as the newest frame, together with
+   the next action, and the model predicts again. After 8 steps it's working entirely from its own
+   predictions, with no simulator running. That's what you play in the demo. To score it, I find the disc and
+   the ball in the imagined frames and compare their positions with the true state from step 1.
+
+**Trained in two stages, not all at once**
+
+1. **Encoder + decoder, together.** They learn to compress a frame into tokens and rebuild it. Then they're
+   **frozen** and never change again.
+2. **Dynamics model, on its own.** Every training frame is turned into tokens once, and the GRU or transformer
+   learns to predict the next frame's tokens.
+
+Why not train everything together? If the encoder could still change while the dynamics model learns, it could
+cheat: give every frame the same tokens, and the next frame becomes trivial to predict but
+useless. Freezing it also means the GRU and the transformer are compared on exactly the same tokens.
 
 ## Key ML decisions
 
@@ -104,6 +139,7 @@ flowchart LR
 - Token GRU + rollout evaluation on val/test/held-out
 - Multi-step training for the token GRU: self-corrupted context (replicated over 2 seeds)
 - Causal transformer: beats the GRU baseline on test (one training seed so far)
+- Playable demo: arrow keys drive the transformer, no simulator
 
 **Rollout results** (test, 1500 windows, median position error in px, agent / ball, *k* steps after the
 burn-in)
@@ -184,19 +220,44 @@ the ball never comes back. This is rare: the ball is missing in 0.3% of test rol
 - **Parallel prediction plus more plain training for the transformer:** unlike the GRU, it kept
   improving with another 20k teacher-forced steps (val, ball at 25 steps: 4.0 → 3.2 px).
 
-**Next**
-- Playable demo: arrow keys drive the model, no simulator
-- Planning in imagination: push the ball into a goal using only the model
+**Playing inside the model**
 
-<!-- GIF: playable demo, e.g. ![Playable demo](assets/demo.gif) -->
-*GIF coming soon: playing the game inside the model*
+![Playing inside the model](assets/play_demo.gif)
+
+*Me playing, with the simulator replaying the same key presses on the left. After 8 real frames the
+right side is generated by the transformer alone, about 4 ms per step on Apple silicon. The two drift apart,
+but the imagined game keeps behaving like the real one.*
+
+- **Moves stay physical in long games.** Over 200 random-play games of 500 steps, I advanced the simulator one
+  step from the model's *own* positions and compared. Free-flight moves were typically 0.3–0.4 px off,
+  about the measurement noise, and no worse at step 500 than at the start.
+- **The ball disappeared at some point in 14 of those 200 games**, mostly right after the agent touched it.
+- **The ball goes dead.** Late in long games it sits in a bottom corner 23% of the time (4% in the real
+  game), and pushing it often does nothing. In my own games, I started the simulator from 19 moments where I
+  touched a cornered ball: with the same keys it came out 19 times in the simulator and 8 times in the
+  model. (Many of these moments overlap, so this isn't an exact rate.)
+
+![Ball stuck in a corner](assets/stuck_corner.gif)
+
+*The stuck corner: both sides start from the same position and get the same keys. Only the simulator's
+ball moves.*
+
+**Next**
+- Find out why the ball sticks
+- Planning in imagination: push the ball into a goal using only the model
 
 ## Setup
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,demo]"
 pytest
+```
+
+Play the game inside the model (needs the trained checkpoints in `runs/`, which are not in the repo yet):
+
+```bash
+python scripts/play.py            # arrows = thrust, R = new start, Tab = compare with the simulator
 ```
 
 ## Layout
@@ -209,6 +270,6 @@ pytest
 | `worldmodel/training` | Losses and training steps |
 | `worldmodel/eval` | Horizon metrics, probes, reconstruction and rollout evaluation |
 | `worldmodel/planning` | Planning inside the learned model (planned) |
-| `worldmodel/demo` | Imagination rollouts and the playable demo (planned) |
+| `worldmodel/demo` | The playable demo: step loop and real starting positions |
 | `scripts/` | Runnable entry points (data collection, training, evaluation) |
 | `configs/` | One YAML per experiment |
